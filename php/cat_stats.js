@@ -1,0 +1,475 @@
+(function () {
+  'use strict';
+
+  // ---------- Inställningar ----------
+  const CONFIG = {
+    tableBodySelector: '#table-body',   // <tbody> med kolumnerna: Timestamp (ms), Date & Time, Movement Direction
+    statsContainerId: 'cat-stats',      // <div> där statistiken skrivs ut
+    chartCanvasId: 'cat-chart',         // <canvas> för diagrammet (lägg i en div med fast höjd, position: relative)
+    pieCanvasId: 'cat-pie-chart',       // <canvas> för cirkeldiagrammet (idag), också i en div med fast höjd
+    utcOffsetHours: 1,                  // UTC+1
+    longOutsideHours: 12,               // statuskortet blir amber när katten varit ute längre än så här
+    birthDate: [2020, 1, 25],           // Max födelsedag: år, månad, dag
+    ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
+    refreshMs: 10000,                   // automatisk uppdatering (ms): var 10:e sekund
+    colors: {
+      excursions: 'rgba(184,184,184,0.5)',
+      excursionsStrong: '#D6D6D6',
+      excursionsOver: '#8F8F8F',            // mörkare grått för den del av inre ringen som överstiger ett varv (3 utflykter)          // samma ljusgrå utan genomskinlighet (inre ringen)
+      warning: '#E8890C',                     // amber: katten har varit ute länge
+      excursionsSolid: '#D6D6D6',            // samma ljusgrå färg som ogenomskinlig skiva
+      inside: '#D96B43',
+      outside: '#3B82F6',
+    },
+    inkSecondary: '#666666',
+    inkPrimary: getComputedStyle(document.documentElement).color || '#1a1a1a',
+    gridColor: 'rgba(128,128,128,0.2)',
+    highlightColor: 'rgba(59,130,246,0.15)',  // bakgrund för markerade rader i statistiken
+    legendGap: 16,                      // extra avstånd (px) mellan förklaringstexterna och grafen
+  };
+
+  const OFF = CONFIG.utcOffsetHours * 3600000;
+  const DAY = 86400000;
+  const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  // ---------- Hjälpfunktioner ----------
+  const pad = n => String(n).padStart(2, '0');
+  const shifted = ms => new Date(ms + OFF);                       // läs med getUTC*() => tid i UTC+1
+  const fmtDate = ms => { const d = shifted(ms); return `${pad(d.getUTCDate())}-${pad(d.getUTCMonth() + 1)}-${d.getUTCFullYear()}`; };
+  const fmtDM = ms => { const d = shifted(ms); return `${pad(d.getUTCDate())}/${pad(d.getUTCMonth() + 1)}`; };
+  const fmtClock = ms => { const d = shifted(ms); return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`; };
+  const fmtDur = ms => {
+    const s = Math.floor(ms / 1000);
+    return `${Math.floor(s / 3600)} h ${pad(Math.floor((s % 3600) / 60))} min ${pad(s % 60)} s`;
+  };
+  const fmtHM = ms => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; };  // utan sekunder
+  const dayStart = ms => Math.floor((ms + OFF) / DAY) * DAY - OFF; // midnatt (UTC+1) för dygnet som ms ligger i
+
+  const stateOf = dir =>
+    (dir === 'ENTRY' || dir === 'ENTRANCE') ? 'INSIDE' :
+    (dir === 'EXIT') ? 'OUTSIDE' : 'UNKNOWN';
+
+  // ---------- Läs data ur tabellen ----------
+  function readEvents() {
+    return [...document.querySelectorAll(`${CONFIG.tableBodySelector} tr`)]
+      .map(tr => {
+        const td = tr.querySelectorAll('td');
+        if (td.length < 3) return null;
+        const dir = td[2].textContent.trim().toUpperCase();
+        return { ts: Number(td[0].textContent.trim()), dir, state: stateOf(dir) };
+      })
+      .filter(e => e && Number.isFinite(e.ts))
+      .sort((a, b) => a.ts - b.ts);
+  }
+
+  // Antal utflykter (EXIT) i intervallet [from, to)
+  const countExcursions = (events, from, to) =>
+    events.filter(e => e.state === 'OUTSIDE' && e.ts >= from && e.ts < to).length;
+
+  // Tid inne/ute i [from, to). Bara giltiga rader (ENTRY/EXIT) styr tillståndet,
+  // och tillståndet bärs över från händelsen före intervallets början.
+  function timeInStates(valid, from, to) {
+    let inside = 0, outside = 0;
+    for (let i = 0; i < valid.length; i++) {
+      const a = Math.max(valid[i].ts, from);
+      const b = Math.min(i + 1 < valid.length ? valid[i + 1].ts : to, to);
+      if (b <= a) continue;
+      if (valid[i].state === 'INSIDE') inside += b - a; else outside += b - a;
+    }
+    return { inside, outside };
+  }
+
+  // ---------- Statistik ----------
+  function renderStats(events, nowMs) {
+    const el = document.getElementById(CONFIG.statsContainerId);
+    if (!el) return;
+
+    const valid = events.filter(e => e.state !== 'UNKNOWN');
+    const last = events[events.length - 1];
+    const todayStart = dayStart(nowMs);
+    const daysSinceMon = (shifted(todayStart).getUTCDay() + 6) % 7;  // måndag = veckostart
+    const weekStart = todayStart - daysSinceMon * DAY;
+    const t = timeInStates(valid, todayStart, nowMs);
+    const w = timeInStates(valid, weekStart, nowMs);
+    // Förra veckan och genomsnittsvecka: bara hela veckor (mån–sön) som ligger helt inom datat
+    const firstTs = valid.length ? valid[0].ts : null;
+    const prevStart = weekStart - 7 * DAY;
+    const prev = (firstTs !== null && firstTs <= prevStart) ? timeInStates(valid, prevStart, weekStart) : null;
+    let sumIn = 0, sumOut = 0, sumExc = 0, nWeeks = 0;
+    let sumInP = 0, sumOutP = 0, sumExcP = 0;                        // snitt vid samma punkt i veckan
+    const elapsed = nowMs - weekStart;
+    if (firstTs !== null) {
+      const ds = dayStart(firstTs);
+      let s = ds - ((shifted(ds).getUTCDay() + 6) % 7) * DAY;
+      if (s < firstTs) s += 7 * DAY;
+      for (; s + 7 * DAY <= weekStart; s += 7 * DAY) {
+        const r = timeInStates(valid, s, s + 7 * DAY);
+        sumIn += r.inside; sumOut += r.outside; nWeeks++;
+        sumExc += countExcursions(events, s, s + 7 * DAY);
+        const rp = timeInStates(valid, s, s + elapsed);
+        sumInP += rp.inside; sumOutP += rp.outside; sumExcP += countExcursions(events, s, s + elapsed);
+      }
+    }
+    // Förra veckan och snittvecka: timmar + minuter med en decimal (ingen sekunddata)
+    const fmtDurMin = ms => {
+      const t = Math.round(ms / 60000 * 10) / 10;
+      const h = Math.floor(t / 60);
+      return `${h} h ${(t - h * 60).toFixed(1)} min`;
+    };
+    const dur = ms => (ms === null ? '–' : fmtDurMin(ms));
+    const avgExc = nWeeks ? String(Math.round(sumExc / nWeeks)) : '–';
+    const avgOut = dur(nWeeks ? sumOut / nWeeks : null);
+    const avgIn = dur(nWeeks ? sumIn / nWeeks : null);
+
+    // ---- Layout: statuskort, rutor för idag, veckojämförelse, sidfot ----
+    const stateColor = { INSIDE: CONFIG.colors.inside, OUTSIDE: CONFIG.colors.outside, UNKNOWN: '#8a8a8a' };
+    const state = last ? last.state : 'UNKNOWN';
+    const sinceMs = last ? nowMs - last.ts : 0;
+    const longOut = state === 'OUTSIDE' && sinceMs > CONFIG.longOutsideHours * 3600000;
+    const fmtAgo = ms => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; };
+
+    const statusCard = `<div style="width:calc(100% - 2.5cm);box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:16px 18px;margin-bottom:12px;">` +
+      `<div style="font-size:12px;opacity:.85;letter-spacing:.06em;">CURRENT STATUS</div>` +
+      `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longOut ? ` · out ${CONFIG.longOutsideHours}+ h` : ''}</div>` +
+      `<div style="font-size:13px;opacity:.92;">${last ? `Last passage ${fmtClock(last.ts)}, ${fmtDate(last.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
+
+    const tile = (label, value, color) =>
+      `<div style="flex:1 1 140px;border-left:4px solid ${color};background:rgba(128,128,128,0.1);border-radius:8px;padding:10px 12px;">` +
+      `<div style="font-size:12px;opacity:.7;">${label}</div><div style="font-size:22px;font-weight:700;">${value}</div></div>`;
+    const todayRow = `<div style="width:calc(100% - 2.5cm);box-sizing:border-box;display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">` +
+      tile('Excursions today', countExcursions(events, todayStart, nowMs + 1), CONFIG.colors.excursionsSolid) +
+      tile('Time outside today', fmtHM(t.outside), CONFIG.colors.outside) +
+      tile('Time inside today', fmtHM(t.inside), CONFIG.colors.inside) + `</div>`;
+
+    // Pil: veckans värde jämfört med snittveckan vid samma punkt i veckan (±10 % = ≈)
+    const arrow = (v, ref) => (!ref ? '' : Math.abs(v / ref - 1) < 0.1 ? ' ≈' : v > ref ? ' ▲' : ' ▼');
+    const pace = nWeeks ? { exc: sumExcP / nWeeks, out: sumOutP / nWeeks, inn: sumInP / nWeeks } : null;
+    const excW = countExcursions(events, weekStart, nowMs + 1);
+    const th = 'text-align:right;padding:6px 8px;font-weight:600;white-space:nowrap;';
+    const td = 'text-align:right;padding:6px 8px;border-top:1px solid rgba(128,128,128,0.25);white-space:nowrap;';
+    const muted = 'opacity:.6;';
+    const wkRow = (label, cur, curRef, prevV, avgV, tip) =>
+      `<tr><td style="${td}text-align:left;">${label}</td>` +
+      `<td style="${td}font-weight:600;" title="${tip}">${cur}${curRef}</td>` +
+      `<td style="${td}${muted}">${prevV}</td><td style="${td}${muted}">${avgV}</td></tr>`;
+    const weekTable = `<div style="width:calc(100% - 2.5cm);overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:14px;">` +
+      `<tr><th style="${th}text-align:left;"></th><th style="${th}">This week</th>` +
+      `<th style="${th}${muted}">Previous week</th><th style="${th}${muted}">Average week</th></tr>` +
+      wkRow('Excursions', excW, arrow(excW, pace && pace.exc), prev ? countExcursions(events, prevStart, weekStart) : '–', avgExc,
+        pace ? `Average at this point of the week: ${pace.exc.toFixed(1)}` : '') +
+      wkRow('Time outside', fmtHM(w.outside), arrow(w.outside, pace && pace.out), dur(prev ? prev.outside : null), avgOut,
+        pace ? `Average at this point of the week: ${fmtDurMin(pace.out)}` : '') +
+      wkRow('Time inside', fmtHM(w.inside), arrow(w.inside, pace && pace.inn), dur(prev ? prev.inside : null), avgIn,
+        pace ? `Average at this point of the week: ${fmtDurMin(pace.inn)}` : '') +
+      `</table></div>`;
+
+    const footer = `<div style="font-size:12px;opacity:.6;margin-top:10px;">Updated ${fmtClock(nowMs)}, ${fmtDate(nowMs)}</div>`;
+    el.innerHTML = statusCard + todayRow + weekTable + footer;
+  }
+
+  // ---------- Cirkeldiagram (idag) ----------
+  // Yttre ring: tid ute / tid inne (etiketter utanför med tid och procent).
+  // Inre ring: antal utflykter, där ett helt varv = 3 utflykter. Siffran i mitten visar antalet.
+  let pie = null;
+  let pieExcursions = 0;
+  let pieRingVisible = true;
+  let pieBg = '#ffffff';
+  const EXC_PER_LAP = 3;
+
+  // Bakgrundsfärgen bakom diagrammet (används för de tunna mellanrummen mellan fälten)
+  function cardBg(el) {
+    for (let n = el; n; n = n.parentElement) {
+      const bg = getComputedStyle(n).backgroundColor;
+      if (bg && bg !== 'transparent' && !/rgba\(\s*0,\s*0,\s*0,\s*0\s*\)/.test(bg)) return bg;
+    }
+    return '#ffffff';
+  }
+
+  const pieDonut = {
+    id: 'pieDonut',
+    afterDatasetsDraw(ch) {
+      const arcs = ch.getDatasetMeta(0).data;
+      if (!arcs.length) return;
+      const c = ch.ctx;
+      const cx = arcs[0].x, cy = arcs[0].y, R = arcs[0].outerRadius;
+      const data = ch.data.datasets[0].data;
+      const colors = ch.data.datasets[0].backgroundColor;
+      const total = data.reduce((a, v, i) => a + (ch.getDataVisibility(i) ? v : 0), 0);
+      c.save();
+
+      // Etiketter utanför ringen, med ledlinje, i fältets färg
+      c.font = 'bold 15px sans-serif';
+      c.textBaseline = 'middle';
+      arcs.forEach((arc, i) => {
+        if (!ch.getDataVisibility(i) || !total || !data[i]) return;
+        // Ledlinje: börjar med litet avstånd från fältet och går snett (45°) utåt till en etikett vid sidan av cirkeln.
+        // Time outside hamnar nere till höger och Time inside uppe till vänster (rotationen sätts i updatePie).
+        const mid = (arc.startAngle + arc.endAngle) / 2;
+        const cos = Math.cos(mid), sin = Math.sin(mid);
+        const side = cos >= 0 ? 1 : -1, vs = sin >= 0 ? 1 : -1;
+        const gap = Math.max(6, R * 0.04), d45 = R * 0.2 * Math.SQRT1_2;
+        const x1 = cx + cos * (R + gap), y1 = cy + sin * (R + gap);
+        const x2 = x1 + side * d45, y2 = y1 + vs * d45;
+        c.strokeStyle = colors[i];
+        c.lineWidth = 2;
+        c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
+        c.fillStyle = colors[i];
+        c.textAlign = side > 0 ? 'left' : 'right';
+        const tx = x2 + side * 6;
+        const ty = vs > 0 ? y2 + 17 : y2 - 17;
+        c.fillText(fmtHM(data[i]), tx, ty - 9);
+        c.fillText(`(${(data[i] / total * 100).toFixed(1)}%)`, tx, ty + 9);
+      });
+
+      // Inre ring: utflykter. Ett varv = 3 utflykter (4 utflykter = 1 1/3 varv).
+      if (pieRingVisible) {
+        const r2 = R * 0.65, r1 = R * 0.49, rm = (r1 + r2) / 2;
+        const n = pieExcursions;
+        const rem = n % EXC_PER_LAP;
+        const frac = n === 0 ? 0 : (rem === 0 ? 1 : rem / EXC_PER_LAP);
+        const a0 = -Math.PI / 2, a1 = a0 + Math.PI * 2 * frac;
+        c.lineWidth = r2 - r1;
+        c.lineCap = 'butt';
+        c.strokeStyle = 'rgba(128,128,128,0.15)';                                                // bana
+        c.beginPath(); c.arc(cx, cy, rm, 0, Math.PI * 2); c.stroke();
+        // Första varvet (1-3 utflykter) i ljusgrått; den del som överstiger 3 utflykter ritas ovanpå i mörkare grått
+        const f1 = Math.min(n, EXC_PER_LAP) / EXC_PER_LAP;
+        if (f1 > 0) {
+          c.strokeStyle = CONFIG.colors.excursionsStrong;
+          c.beginPath(); c.arc(cx, cy, rm, a0, a0 + Math.PI * 2 * f1); c.stroke();
+        }
+        if (n > EXC_PER_LAP) {
+          c.strokeStyle = CONFIG.colors.excursionsOver;
+          c.beginPath(); c.arc(cx, cy, rm, a0, a1); c.stroke();
+        }
+        c.strokeStyle = pieBg;                                                                   // tunna skiljelinjer
+        c.lineWidth = 3;
+        [a0, a1].forEach(a => {
+          c.beginPath();
+          c.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1);
+          c.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
+          c.stroke();
+        });
+        c.fillStyle = CONFIG.inkPrimary;
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.font = `bold ${Math.round(R * 0.3)}px sans-serif`;
+        c.fillText(String(n), cx, cy - R * 0.08);
+        c.font = `bold ${Math.round(R * 0.11)}px sans-serif`;
+        c.fillText(n === 1 ? 'excursion' : 'excursions', cx, cy + R * 0.17);
+      }
+      c.restore();
+    },
+  };
+
+  // Roterar donuten så att Time outside har sin mitt nere till höger (Time inside hamnar då uppe till vänster)
+  function updatePie() {
+    const d = pie.data.datasets[0].data;
+    const v = i => (pie.getDataVisibility(i) ? d[i] : 0);
+    const tot = v(0) + v(1);
+    pie.options.rotation = 135 - (tot ? v(0) / tot : 0) * 180;
+    pie.update();
+  }
+
+  function renderPie(events, nowMs) {
+    const canvas = document.getElementById(CONFIG.pieCanvasId);
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    const valid = events.filter(e => e.state !== 'UNKNOWN');
+    const t = timeInStates(valid, dayStart(nowMs), nowMs);
+    pieExcursions = countExcursions(events, dayStart(nowMs), nowMs + 1);
+    const data = [t.outside, t.inside];
+
+    if (pie) {
+      pie.data.datasets[0].data = data;
+      updatePie();
+      return;
+    }
+
+    pieBg = cardBg(canvas);
+    pie = new Chart(canvas, {
+      type: 'doughnut',
+      plugins: [pieDonut],
+      data: {
+        labels: ['Time outside today', 'Time inside today'],
+        datasets: [{
+          data,
+          backgroundColor: [CONFIG.colors.outside, CONFIG.colors.inside],
+          borderColor: pieBg,
+          borderWidth: 3,
+        }],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        cutout: '72%',
+        rotation: 0,
+        layout: { padding: { top: 40, bottom: 40, left: 130, right: 130 } },
+        plugins: {
+          legend: { display: false },                                 // egen HTML-förklaring med ikryssningsrutor
+          tooltip: { callbacks: { label: ctx => `${ctx.label}: ${fmtDur(ctx.parsed)}` } },
+        },
+      },
+    });
+    updatePie();
+    const colors = pie.data.datasets[0].backgroundColor;
+    const items = pie.data.labels.map((label, i) => ({ label, color: colors[i] }));
+    items.push({ label: `Number of excursions today (1 circle = ${EXC_PER_LAP} excursions)`, color: CONFIG.colors.excursionsStrong });
+    buildLegend(canvas, items, (i, on) => {
+      if (i === items.length - 1) pieRingVisible = on;               // inre ringen och siffran i mitten
+      else if (pie.getDataVisibility(i) !== on) pie.toggleDataVisibility(i);
+      updatePie();
+    });
+  }
+
+  // ---------- Diagram (senaste 7 dagarna) ----------
+  let chart = null;
+
+  const valueLabels = {
+    id: 'valueLabels',
+    afterDatasetsDraw(ch) {
+      const c = ch.ctx;
+      c.save();
+      c.fillStyle = CONFIG.inkPrimary;
+      c.font = '11px sans-serif';
+      c.textAlign = 'center';
+      ch.data.datasets.forEach((d, i) => {
+        if (!ch.isDatasetVisible(i)) return;
+        ch.getDatasetMeta(i).data.forEach((bar, j) => {
+          const v = d.data[j];
+          c.fillText(d._int ? String(v) : Number(v).toFixed(1), bar.x, bar.y - 4);
+        });
+      });
+      c.restore();
+    },
+  };
+
+  function buildWeekData(events, nowMs) {
+    const valid = events.filter(e => e.state !== 'UNKNOWN');
+    const todayStart = dayStart(nowMs);
+    const labels = [], exc = [], inside = [], outside = [];
+    for (let d = 6; d >= 0; d--) {
+      const from = todayStart - d * DAY;
+      const to = Math.min(from + DAY, nowMs);                       // dagens stapel räknas fram till nu
+      const t = timeInStates(valid, from, to);
+      labels.push(`${WEEKDAYS[shifted(from).getUTCDay()]} ${fmtDM(from)}`);
+      exc.push(countExcursions(events, from, from + DAY));
+      inside.push(Math.round(t.inside / 3.6e5) / 10);               // timmar, 1 decimal
+      outside.push(Math.round(t.outside / 3.6e5) / 10);
+    }
+    return { labels, exc, inside, outside };
+  }
+
+  // HTML-förklaring med ikryssningsrutor (ingen färgad ruta): rutans färg = stapelns/tårtbitens färg.
+  // Kryssa i/ur för att visa/dölja respektive kategori.
+  function buildLegend(canvas, items, onToggle) {
+    const box = document.createElement('div');
+    box.style.cssText = `display:flex;flex-wrap:wrap;gap:16px;margin-bottom:${CONFIG.legendGap}px;font-size:12px;color:${CONFIG.inkSecondary};`;
+    items.forEach((it, i) => {
+      const label = document.createElement('label');
+      label.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = true;
+      cb.style.margin = '0';
+      cb.style.accentColor = it.color;
+      cb.addEventListener('change', () => onToggle(i, cb.checked));
+      label.append(cb, document.createTextNode(it.label));
+      box.appendChild(label);
+    });
+    const anchor = canvas.parentElement;                              // div med fast höjd runt canvas
+    anchor.parentElement.insertBefore(box, anchor);
+  }
+
+  function renderChart(events, nowMs) {
+    const canvas = document.getElementById(CONFIG.chartCanvasId);
+    if (!canvas || typeof Chart === 'undefined') return;
+
+    const { labels, exc, inside, outside } = buildWeekData(events, nowMs);
+    // Höger axel: multipel av 4 så att rutnätet linjerar med vänster axel (0–24 h, 4 intervall)
+    const y1max = Math.max(4, Math.ceil(Math.max(...exc) / 4) * 4);
+
+    const datasets = [
+      { label: 'Time outside, hours (left axis)', data: outside, backgroundColor: CONFIG.colors.outside, yAxisID: 'y' },
+      { label: 'Time inside, hours (left axis)', data: inside, backgroundColor: CONFIG.colors.inside, yAxisID: 'y' },
+      { label: 'Number of excursions (right axis)', data: exc, backgroundColor: CONFIG.colors.excursions, yAxisID: 'y1', _int: true },
+    ];
+
+    if (chart) {
+      chart.data.labels = labels;
+      chart.data.datasets.forEach((ds, i) => { ds.data = datasets[i].data; });
+      chart.options.scales.y1.max = y1max;
+      chart.options.scales.y1.ticks.stepSize = y1max / 4;
+      chart.update();
+      return;
+    }
+
+    const axisTitle = text => ({ display: true, text, color: CONFIG.inkSecondary, font: { size: 11 } });
+    chart = new Chart(canvas, {
+      type: 'bar',
+      plugins: [valueLabels],
+      data: { labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        layout: { padding: { top: 16 } },
+        plugins: {
+          legend: { display: false },                                   // egen HTML-förklaring med ikryssningsrutor
+        },
+        scales: {
+          x: { grid: { display: false }, ticks: { color: CONFIG.inkSecondary, font: { size: 11 } } },
+          y: {
+            position: 'left', min: 0, max: 24,
+            ticks: { stepSize: 6, color: CONFIG.inkSecondary, font: { size: 11 } },
+            grid: { color: CONFIG.gridColor },
+            title: axisTitle('hours'),
+          },
+          y1: {
+            position: 'right', min: 0, max: y1max,
+            ticks: { stepSize: y1max / 4, color: CONFIG.inkSecondary, font: { size: 11 } },
+            grid: { display: false },
+            title: axisTitle('excursions'),
+          },
+        },
+        datasets: { bar: { borderRadius: 4, maxBarThickness: 22 } },
+      },
+    });
+    buildLegend(canvas, chart.data.datasets.map(ds => ({ label: ds.label, color: ds.backgroundColor })), (i, on) => {
+      chart.setDatasetVisibility(i, on);
+      chart.update();
+    });
+  }
+
+  // ---------- Ålder: år, månader, dagar sedan födelsedagen ----------
+  function renderAge(nowMs) {
+    const el = document.getElementById(CONFIG.ageElementId);
+    if (!el) return;
+    const n = shifted(nowMs);
+    const [by, bm, bd] = CONFIG.birthDate;
+    let y = n.getUTCFullYear() - by;
+    let m = n.getUTCMonth() + 1 - bm;
+    let d = n.getUTCDate() - bd;
+    if (d < 0) { m--; d += new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), 0)).getUTCDate(); }  // dagar i föregående månad
+    if (m < 0) { y--; m += 12; }
+    const u = (v, word) => `${v} ${word}${v === 1 ? '' : 's'}`;
+    el.textContent = `${u(y, 'year')}, ${u(m, 'month')}, ${u(d, 'day')}`;
+  }
+
+  // ---------- Publikt API ----------
+  function refresh() {
+    const events = readEvents();
+    const lastTs = events.length ? events[events.length - 1].ts : 0;
+    const nowMs = Math.max(Date.now(), lastTs);                      // skydd mot klockskillnad
+    renderAge(nowMs);
+    renderStats(events, nowMs);
+    renderPie(events, nowMs);
+    renderChart(events, nowMs);
+  }
+
+  window.CatStats = { refresh };
+
+  document.addEventListener('DOMContentLoaded', () => {
+    refresh();
+    setInterval(refresh, CONFIG.refreshMs);
+  });
+})();
