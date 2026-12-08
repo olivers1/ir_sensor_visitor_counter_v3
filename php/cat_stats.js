@@ -123,15 +123,16 @@
 
     // ---- Layout: statuskort, rutor för idag, veckojämförelse, sidfot ----
     const stateColor = { INSIDE: CONFIG.colors.inside, OUTSIDE: CONFIG.colors.outside, UNKNOWN: '#8a8a8a' };
-    const state = last ? last.state : 'UNKNOWN';
-    const sinceMs = last ? nowMs - last.ts : 0;
+    const lastValid = valid.length ? valid[valid.length - 1] : null;   // status utgår från senaste giltiga ENTRY/EXIT (INVALID ignoreras)
+    const state = lastValid ? lastValid.state : 'UNKNOWN';
+    const sinceMs = lastValid ? nowMs - lastValid.ts : 0;
     const longOut = state === 'OUTSIDE' && sinceMs > CONFIG.longOutsideHours * 3600000;
     const fmtAgo = ms => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; };
 
     const statusCard = `<div style="width:calc(100% - 2.5cm);box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:16px 18px;margin-bottom:12px;">` +
       `<div style="font-size:12px;opacity:.85;letter-spacing:.06em;">CURRENT STATUS</div>` +
       `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longOut ? ` · out ${CONFIG.longOutsideHours}+ h` : ''}</div>` +
-      `<div style="font-size:13px;opacity:.92;">${last ? `Last passage ${fmtClock(last.ts)}, ${fmtDate(last.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
+      `<div style="font-size:13px;opacity:.92;">${lastValid ? `Last passage ${fmtClock(lastValid.ts)}, ${fmtDate(lastValid.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
 
     const tile = (label, value, color) =>
       `<div style="flex:1 1 140px;border-left:4px solid ${color};background:rgba(128,128,128,0.1);border-radius:8px;padding:10px 12px;">` +
@@ -197,28 +198,49 @@
       const total = data.reduce((a, v, i) => a + (ch.getDataVisibility(i) ? v : 0), 0);
       c.save();
 
-      // Etiketter utanför ringen, med ledlinje, i fältets färg
+      // Etiketter med ledlinje i fältets färg. Placeringen är dynamisk: varje etikett hamnar på sidan av cirkeln där
+      // dess fält ligger, hålls inom ringens höjd (tar ingen plats ovanför/under) och flyttas isär om de krockar.
       c.font = 'bold 15px sans-serif';
       c.textBaseline = 'middle';
+      const gap = Math.max(6, R * 0.04), halfH = 19, yMax = R - halfH;
+      const labels = [];
       arcs.forEach((arc, i) => {
         if (!ch.getDataVisibility(i) || !total || !data[i]) return;
-        // Ledlinje: börjar med litet avstånd från fältet och går snett (45°) utåt till en etikett vid sidan av cirkeln.
-        // Time outside hamnar nere till höger och Time inside uppe till vänster (rotationen sätts i updatePie).
-        const mid = (arc.startAngle + arc.endAngle) / 2;
-        const cos = Math.cos(mid), sin = Math.sin(mid);
-        const side = cos >= 0 ? 1 : -1, vs = sin >= 0 ? 1 : -1;
-        const gap = Math.max(6, R * 0.04), d45 = R * 0.2 * Math.SQRT1_2;
-        const x1 = cx + cos * (R + gap), y1 = cy + sin * (R + gap);
-        const x2 = x1 + side * d45, y2 = y1 + vs * d45;
-        c.strokeStyle = colors[i];
+        // Fästpunkten väljs dynamiskt någonstans på själva tårtbiten: den vinkel inom biten som ligger närmast mitten
+        // men inte för högt upp/långt ner, så att etiketten ryms inom ringens höjd.
+        const sMax = 0.72, mid = (arc.startAngle + arc.endAngle) / 2, span = arc.endAngle - arc.startAngle;
+        const padA = Math.min(0.06, span / 4);
+        let a = null, best = Infinity;
+        for (let k = 0; k <= 72; k++) {
+          const t = arc.startAngle + padA + (span - 2 * padA) * k / 72;
+          const pen = (Math.abs(Math.sin(t)) > sMax ? 100 + Math.abs(Math.sin(t)) : 0) + Math.abs(t - mid);
+          if (pen < best) { best = pen; a = t; }
+        }
+        const side = Math.abs(Math.cos(a)) < 0.01 ? (Math.sin(a) > 0 ? 1 : -1) : (Math.cos(a) > 0 ? 1 : -1);   // rakt upp -> vänster, rakt ner -> höger
+        const x1 = cx + Math.cos(a) * (R + gap), y1 = cy + Math.sin(a) * (R + gap);
+        const vs = (y1 - cy) >= 0 ? 1 : -1;
+        const want = (y1 - cy) + vs * Math.max(8, Math.min(R * 0.14, yMax - Math.abs(y1 - cy)));   // snett utåt, men inom ringens höjd
+        labels.push({ i, side, x1, y1, y: Math.max(-yMax, Math.min(yMax, want)) });
+      });
+      [1, -1].forEach(sd => {                                           // undvik överlapp mellan etiketter på samma sida
+        const L = labels.filter(l => l.side === sd).sort((p, q) => p.y - q.y);
+        const minD = 2 * halfH + 2;
+        for (let k = 1; k < L.length; k++) if (L[k].y - L[k - 1].y < minD) L[k].y = L[k - 1].y + minD;
+        for (let k = L.length - 1; k >= 0; k--) {
+          if (L[k].y > yMax) L[k].y = yMax;
+          if (k < L.length - 1 && L[k + 1].y - L[k].y < minD) L[k].y = L[k + 1].y - minD;
+        }
+      });
+      labels.forEach(l => {
+        const y2 = cy + l.y, x2 = l.x1 + l.side * Math.max(8, Math.abs(y2 - l.y1));
+        c.strokeStyle = colors[l.i];
         c.lineWidth = 2;
-        c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.stroke();
-        c.fillStyle = colors[i];
-        c.textAlign = side > 0 ? 'left' : 'right';
-        const tx = x2 + side * 6;
-        const ty = vs > 0 ? y2 + 17 : y2 - 17;
-        c.fillText(fmtHM(data[i]), tx, ty - 9);
-        c.fillText(`(${(data[i] / total * 100).toFixed(1)}%)`, tx, ty + 9);
+        c.beginPath(); c.moveTo(l.x1, l.y1); c.lineTo(x2, y2); c.stroke();
+        c.fillStyle = colors[l.i];
+        c.textAlign = l.side > 0 ? 'left' : 'right';
+        const tx = x2 + l.side * 6;
+        c.fillText(fmtHM(data[l.i]), tx, y2 - 9);
+        c.fillText(`(${(data[l.i] / total * 100).toFixed(1)}%)`, tx, y2 + 9);
       });
 
       // Inre ring: utflykter. Ett varv = 3 utflykter (4 utflykter = 1 1/3 varv).
@@ -267,7 +289,7 @@
     const d = pie.data.datasets[0].data;
     const v = i => (pie.getDataVisibility(i) ? d[i] : 0);
     const tot = v(0) + v(1);
-    pie.options.rotation = 135 - (tot ? v(0) / tot : 0) * 180;
+    pie.options.rotation = 0;                                       // första tårtbiten (Time outside) startar vid 90° (klockan 12), medurs
     pie.update();
   }
 
@@ -304,7 +326,7 @@
         maintainAspectRatio: false,
         cutout: '72%',
         rotation: 0,
-        layout: { padding: { top: 40, bottom: 40, left: 130, right: 130 } },
+        layout: { padding: { top: 10, bottom: 10, left: 130, right: 130 } },
         plugins: {
           legend: { display: false },                                 // egen HTML-förklaring med ikryssningsrutor
           tooltip: { callbacks: { label: ctx => `${ctx.label}: ${fmtDur(ctx.parsed)}` } },
