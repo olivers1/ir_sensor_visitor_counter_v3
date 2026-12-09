@@ -16,8 +16,8 @@
     mobileMaxWidth: 640,                // fönsterbredd (px) som räknas som mobil: då används mobilanpassad layout
     colors: {
       excursions: 'rgba(184,184,184,0.5)',
-      excursionsStrong: '#D6D6D6',
-      excursionsOver: '#8F8F8F',            // mörkare grått för den del av inre ringen som överstiger ett varv (3 utflykter)          // samma ljusgrå utan genomskinlighet (inre ringen)
+      excursionsStrong: '#A0A0A0',
+      excursionsOver: '#6B6B6B',            // mörkare grått för den del av inre ringen som överstiger ett varv (3 utflykter)          // samma ljusgrå utan genomskinlighet (inre ringen)
       warning: '#E8890C',                     // amber: katten har varit ute länge
       excursionsSolid: '#D6D6D6',            // samma ljusgrå färg som ogenomskinlig skiva
       inside: '#D96B43',
