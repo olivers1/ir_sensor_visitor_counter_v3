@@ -12,49 +12,37 @@
         margin: 16px;
     }
 
+    /* Whole page centred. The header (cat image, CAT OBSERVER, MAX, age) and the Statistics column are built by cat_stats.js */
     .page {
-        max-width: 960px;
-    }
-
-    /* Container for ASCII cat + title */
-    .header-container {
-        display: flex;
-        align-items: center;
-        justify-content: left;
-        margin-bottom: 4px;
-    }
-
-    .ascii-cat {
-        font-family: monospace;
-        margin: 0 20px 0 0;
-        line-height: 1;
-    }
-
-    h1 {
-        margin: 0;
+        max-width: 1080px;
+        margin: 0 auto;
     }
 
     h2 {
-        font-size: 16px;
-        margin: 28px 0 10px;
+        font-size: 17px;
+        color: #666666;
+        margin: 28px auto 10px;
+        width: calc(100% - 2.5cm);
+        box-sizing: border-box;
+        padding-left: 0.3cm;
+        text-align: left;
     }
 
-    .subtitle {
-        font-size: 14px;
-        color: #666666;
-        margin: 0 0 16px;
+    /* Card around each chart; cat_stats.js puts the legend (checkboxes) inside it, above the chart */
+    .card {
+        box-sizing: border-box;
+        width: calc(100% - 2.5cm);
+        margin: 0 auto;
+        background: #f6f6f4;
+        border: 1px solid rgba(11, 11, 11, 0.12);
+        border-radius: 12px;
+        padding: 14px 16px;
     }
 
     /* Containers for the charts: fixed height and position: relative (required by Chart.js / cat_stats.js) */
     .chart-wrap {
         position: relative;
         height: 340px;
-        width: calc(100% - 2.5cm);
-        background: #ffffff;
-    }
-
-    .pie-wrap {
-        height: 320px;
     }
 
     #current-datetime {
@@ -62,11 +50,18 @@
         margin: 6px 0;
     }
 
+    details {
+        width: calc(100% - 2.5cm);
+        margin: 0 auto;
+    }
+
     details summary {
         cursor: pointer;
-        font-weight: 600;
-        font-size: 16px;
+        font-weight: 700;
+        font-size: 17px;
+        color: #666666;
         margin: 28px 0 10px;
+        padding-left: 0.3cm;
     }
 
     table.observations {
@@ -86,28 +81,19 @@
 <body>
 <div class="page">
 
-    <div class="header-container">
-        <pre class="ascii-cat">
- /\_/\
-( o.o )
- > ^ <
-        </pre>
-        <h1>Cat ObServer</h1>
-    </div>
-    <p class="subtitle">Max · <span id="cat-age"></span></p>
-
-    <!-- Status card, today's tiles and week comparison (cat_stats.js) -->
+    <!-- Header with cat image, CAT OBSERVER, MAX and age + status card, today's tiles and week comparison.
+         All built by cat_stats.js (image: max_the_cat.jpeg next to this file) -->
     <div id="cat-stats"></div>
 
     <h2>Today</h2>
-    <div>
+    <div class="card">
         <div class="chart-wrap pie-wrap">
             <canvas id="cat-pie-chart"></canvas>
         </div>
     </div>
 
-    <h2>Last 7 days</h2>
-    <div>
+    <h2>Last Seven Days</h2>
+    <div class="card">
         <div class="chart-wrap">
             <canvas id="cat-chart"></canvas>
         </div>

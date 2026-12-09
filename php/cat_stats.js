@@ -10,6 +10,7 @@
     utcOffsetHours: 1,                  // UTC+1
     longOutsideHours: 12,               // statuskortet blir amber när katten varit ute längre än så här
     birthDate: [2020, 1, 25],           // Max födelsedag: år, månad, dag
+    catImageUrl: 'max_the_cat.jpeg',         // bild på katten (hämtas bara om sidan saknar eget header-element)
     ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
     refreshMs: 10000,                   // automatisk uppdatering (ms): var 10:e sekund
     colors: {
@@ -129,7 +130,7 @@
     const longOut = state === 'OUTSIDE' && sinceMs > CONFIG.longOutsideHours * 3600000;
     const fmtAgo = ms => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; };
 
-    const statusCard = `<div style="width:calc(100% - 2.5cm);box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:16px 18px;margin-bottom:12px;">` +
+    const statusCard = `<div style="width:100%;box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:16px 18px;margin-bottom:12px;">` +
       `<div style="font-size:12px;opacity:.85;letter-spacing:.06em;">CURRENT STATUS</div>` +
       `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longOut ? ` · out ${CONFIG.longOutsideHours}+ h` : ''}</div>` +
       `<div style="font-size:13px;opacity:.92;">${lastValid ? `Last passage ${fmtClock(lastValid.ts)}, ${fmtDate(lastValid.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
@@ -137,7 +138,7 @@
     const tile = (label, value, color) =>
       `<div style="flex:1 1 140px;border-left:4px solid ${color};background:rgba(128,128,128,0.1);border-radius:8px;padding:10px 12px;">` +
       `<div style="font-size:12px;opacity:.7;">${label}</div><div style="font-size:22px;font-weight:700;">${value}</div></div>`;
-    const todayRow = `<div style="width:calc(100% - 2.5cm);box-sizing:border-box;display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">` +
+    const todayRow = `<div style="width:100%;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">` +
       tile('Excursions today', countExcursions(events, todayStart, nowMs + 1), CONFIG.colors.excursionsSolid) +
       tile('Time outside today', fmtHM(t.outside), CONFIG.colors.outside) +
       tile('Time inside today', fmtHM(t.inside), CONFIG.colors.inside) + `</div>`;
@@ -153,7 +154,7 @@
       `<tr><td style="${td}text-align:left;">${label}</td>` +
       `<td style="${td}font-weight:600;" title="${tip}">${cur}${curRef}</td>` +
       `<td style="${td}${muted}">${prevV}</td><td style="${td}${muted}">${avgV}</td></tr>`;
-    const weekTable = `<div style="width:calc(100% - 2.5cm);overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:14px;">` +
+    const weekTable = `<div style="width:100%;overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:14px;">` +
       `<tr><th style="${th}text-align:left;"></th><th style="${th}">This week</th>` +
       `<th style="${th}${muted}">Previous week</th><th style="${th}${muted}">Average week</th></tr>` +
       wkRow('Excursions', excW, arrow(excW, pace && pace.exc), prev ? countExcursions(events, prevStart, weekStart) : '–', avgExc,
@@ -463,6 +464,74 @@
   }
 
   // ---------- Ålder: år, månader, dagar sedan födelsedagen ----------
+  // ---------- Rubrik: kattbild, CAT OBSERVER, MAX och ålder ----------
+  // Byggs av skriptet själv (med inbyggd stil) om sidan inte redan har ett element med id="cat-head".
+  // Bilden hämtas från CONFIG.catImageUrl (lägg filen cat_max.jpg bredvid sidan, eller ändra sökvägen).
+  let headerBuilt = false;
+
+  function baselineOf(el) {
+    const cs = getComputedStyle(el), c = document.createElement('canvas').getContext('2d');
+    c.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+    const mt = c.measureText('H');
+    const lh = cs.lineHeight === 'normal' ? parseFloat(cs.fontSize) * 1.2 : parseFloat(cs.lineHeight);
+    return el.getBoundingClientRect().top + (lh - (mt.fontBoundingBoxAscent + mt.fontBoundingBoxDescent)) / 2 + mt.fontBoundingBoxAscent;
+  }
+
+  // Skalar MAX till samma bredd som CAT OBSERVER och sänker Statistics så att rubrikens baslinje hamnar i höjd med CAT OBSERVER
+  function fitHeader() {
+    if (!headerBuilt) return;
+    const $ = id => document.getElementById(id);
+    const e = $('cat-eyebrow'), m = $('cat-name'), sec = $('cat-stats-col'), h = $('cat-stats-h'), head = $('cat-head');
+    if (!(e && m && sec && h && head)) return;
+    // MAX får sin storlek från titeln vid referensstorleken 21px (oförändrad storlek). Därefter förminskas titeln
+    // så att Cat ObServer och MAX blir exakt lika breda (linjerar i höger- och vänsterkant).
+    e.style.fontSize = '21px';
+    m.style.fontSize = '100px';
+    m.style.fontSize = (100 * (2 / 3) * 0.96 * e.getBoundingClientRect().width / m.getBoundingClientRect().width) + 'px';
+    e.style.fontSize = (21 * m.getBoundingClientRect().width / e.getBoundingClientRect().width) + 'px';
+    sec.style.marginTop = '0px';
+    if (sec.getBoundingClientRect().left >= head.getBoundingClientRect().right - 1)
+      sec.style.marginTop = Math.max(0, baselineOf(e) - baselineOf(h)) + 'px';
+  }
+
+  function buildHeader() {
+    if (headerBuilt || document.getElementById('cat-head')) return;
+    const stats = document.getElementById(CONFIG.statsContainerId);
+    if (!stats || !stats.parentNode) return;
+    const prev = stats.previousElementSibling;
+    const oldHeading = prev && /^H[1-6]$/.test(prev.tagName) && /statistics/i.test(prev.textContent) ? prev : null;
+
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:40px;align-items:flex-start;justify-content:center;width:calc(100% - 2.5cm);margin:0 auto;';
+    const head = document.createElement('header');
+    head.id = 'cat-head';
+    head.style.cssText = 'display:flex;flex-direction:column;align-items:center;text-align:center;gap:10px;min-width:260px;width:max-content;flex:none;';
+    head.innerHTML =
+      '<div><div id="cat-eyebrow" style="font-weight:700;display:inline-block;font-size:21px;letter-spacing:.08em;margin-right:-.08em;color:#666666;">Cat ObServer</div><br>' +
+      '<div id="cat-name" style="display:inline-block;font-size:34px;font-weight:700;margin:0;line-height:1.15;color:#666666;">MAX</div></div>' +
+      `<img src="${CONFIG.catImageUrl}" alt="Max, a tabby cat" style="display:block;margin:0 auto;width:200px;height:auto;border-radius:14px;background:#fff;flex:none;">` +
+      `<div id="${CONFIG.ageElementId}" style="white-space:nowrap;align-self:center;width:100%;text-align:center;padding-left:.08em;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;opacity:.65;"></div>`;
+
+    const sec = document.createElement('section');
+    sec.id = 'cat-stats-col';
+    sec.style.cssText = 'flex:1 1 440px;min-width:0;';
+    const h = oldHeading || document.createElement('h2');
+    h.id = 'cat-stats-h';
+    h.textContent = 'Statistics';
+    h.style.cssText = 'font-size:17px;font-weight:700;margin:0 0 10px;line-height:1.2;color:#666666;text-align:left;padding-left:0.3cm;';
+
+    stats.parentNode.insertBefore(wrap, oldHeading || stats);
+    sec.appendChild(h);
+    sec.appendChild(stats);
+    wrap.appendChild(head);
+    wrap.appendChild(sec);
+    headerBuilt = true;
+    window.addEventListener('resize', fitHeader);
+    const img = head.querySelector('img');
+    img.addEventListener('load', fitHeader);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitHeader);
+  }
+
   function renderAge(nowMs) {
     const el = document.getElementById(CONFIG.ageElementId);
     if (!el) return;
@@ -479,6 +548,7 @@
 
   // ---------- Publikt API ----------
   function refresh() {
+    buildHeader();
     const events = readEvents();
     const lastTs = events.length ? events[events.length - 1].ts : 0;
     const nowMs = Math.max(Date.now(), lastTs);                      // skydd mot klockskillnad
@@ -486,6 +556,7 @@
     renderStats(events, nowMs);
     renderPie(events, nowMs);
     renderChart(events, nowMs);
+    fitHeader();
   }
 
   window.CatStats = { refresh };
