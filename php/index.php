@@ -68,6 +68,18 @@
         border-collapse: collapse;
     }
 
+    /* Mobile layout (narrow screens): full width, tighter spacing. cat_stats.js adapts the tables and charts itself. */
+    @media (max-width: 640px) {
+        body { margin: 10px; }
+        h2 { width: 100%; margin-top: 22px; }
+        .card { width: 100%; padding: 10px 8px; }
+        details { width: 100%; }
+        details summary { margin-top: 22px; }
+        table.observations { display: block; overflow-x: auto; }
+        table.observations td,
+        table.observations th { font-size: 12px; padding: 4px; }
+    }
+
     table.observations td,
     table.observations th {
         border: 0.5px solid black;
@@ -175,7 +187,7 @@ updateDateTime();
 setInterval(updateDateTime, 1000);
 
 loadData();
-setInterval(loadData, 5000);
+setInterval(loadData, 10000);   // fetch new observations every 10 seconds
 </script>
 
 </body>

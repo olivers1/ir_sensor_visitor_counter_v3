@@ -13,6 +13,7 @@
     catImageUrl: 'max_the_cat.jpeg',         // bild på katten (hämtas bara om sidan saknar eget header-element)
     ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
     refreshMs: 10000,                   // automatisk uppdatering (ms): var 10:e sekund
+    mobileMaxWidth: 640,                // fönsterbredd (px) som räknas som mobil: då används mobilanpassad layout
     colors: {
       excursions: 'rgba(184,184,184,0.5)',
       excursionsStrong: '#D6D6D6',
@@ -51,6 +52,19 @@
     (dir === 'EXIT') ? 'OUTSIDE' : 'UNKNOWN';
 
   // ---------- Läs data ur tabellen ----------
+  // ---------- Mobilanpassning ----------
+  // Under CONFIG.mobileMaxWidth px används en mobillayout: smalare tabell, kompakt cirkeldiagram och liggande
+  // stapeldiagram (en rad per dag). Skrivbordsvyn är oförändrad. Layouten byts automatiskt när fönstret ändras.
+  const isMobile = () => window.innerWidth <= CONFIG.mobileMaxWidth;
+
+  // Sätter höjden på diagrammets behållare i mobilläge och återställer den ursprungliga på skrivbord
+  function setWrapHeight(canvas, mobileHeight) {
+    const w = canvas && canvas.parentElement;
+    if (!w) return;
+    if (w.dataset.h0 === undefined) w.dataset.h0 = w.style.height || '';
+    w.style.height = isMobile() ? mobileHeight + 'px' : w.dataset.h0;
+  }
+
   function readEvents() {
     return [...document.querySelectorAll(`${CONFIG.tableBodySelector} tr`)]
       .map(tr => {
@@ -130,15 +144,16 @@
     const longOut = state === 'OUTSIDE' && sinceMs > CONFIG.longOutsideHours * 3600000;
     const fmtAgo = ms => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; };
 
-    const statusCard = `<div style="width:100%;box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:16px 18px;margin-bottom:12px;">` +
+    const mob = isMobile();
+    const statusCard = `<div style="width:100%;box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:${mob ? '14px' : '16px 18px'};margin-bottom:12px;">` +
       `<div style="font-size:12px;opacity:.85;letter-spacing:.06em;">CURRENT STATUS</div>` +
       `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longOut ? ` · out ${CONFIG.longOutsideHours}+ h` : ''}</div>` +
       `<div style="font-size:13px;opacity:.92;">${lastValid ? `Last passage ${fmtClock(lastValid.ts)}, ${fmtDate(lastValid.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
 
     const tile = (label, value, color) =>
-      `<div style="flex:1 1 140px;border-left:4px solid ${color};background:rgba(128,128,128,0.1);border-radius:8px;padding:10px 12px;">` +
-      `<div style="font-size:12px;opacity:.7;">${label}</div><div style="font-size:22px;font-weight:700;">${value}</div></div>`;
-    const todayRow = `<div style="width:100%;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px;">` +
+      `<div style="flex:1 1 ${mob ? 84 : 140}px;min-width:0;border-left:4px solid ${color};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
+      `<div style="font-size:${mob ? 11 : 12}px;opacity:.7;">${label}</div><div style="font-size:${mob ? 15 : 22}px;font-weight:700;white-space:nowrap;">${value}</div></div>`;
+    const todayRow = `<div style="width:100%;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:${mob ? 6 : 10}px;margin-bottom:16px;">` +
       tile('Excursions today', countExcursions(events, todayStart, nowMs + 1), CONFIG.colors.excursionsSolid) +
       tile('Time outside today', fmtHM(t.outside), CONFIG.colors.outside) +
       tile('Time inside today', fmtHM(t.inside), CONFIG.colors.inside) + `</div>`;
@@ -147,14 +162,15 @@
     const arrow = (v, ref) => (!ref ? '' : Math.abs(v / ref - 1) < 0.1 ? ' ≈' : v > ref ? ' ▲' : ' ▼');
     const pace = nWeeks ? { exc: sumExcP / nWeeks, out: sumOutP / nWeeks, inn: sumInP / nWeeks } : null;
     const excW = countExcursions(events, weekStart, nowMs + 1);
-    const th = 'text-align:right;padding:6px 8px;font-weight:600;white-space:nowrap;';
-    const td = 'text-align:right;padding:6px 8px;border-top:1px solid rgba(128,128,128,0.25);white-space:nowrap;';
+    const th = mob ? 'text-align:right;padding:5px 3px;font-weight:600;font-size:10.5px;line-height:1.2;vertical-align:bottom;'
+                   : 'text-align:right;padding:6px 8px;font-weight:600;white-space:nowrap;';
+    const td = 'text-align:right;border-top:1px solid rgba(128,128,128,0.25);white-space:nowrap;' + (mob ? 'padding:6px 3px;font-size:11px;' : 'padding:6px 8px;');
     const muted = 'opacity:.6;';
     const wkRow = (label, cur, curRef, prevV, avgV, tip) =>
       `<tr><td style="${td}text-align:left;">${label}</td>` +
       `<td style="${td}font-weight:600;" title="${tip}">${cur}${curRef}</td>` +
       `<td style="${td}${muted}">${prevV}</td><td style="${td}${muted}">${avgV}</td></tr>`;
-    const weekTable = `<div style="width:100%;overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:14px;">` +
+    const weekTable = `<div style="width:100%;overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:${mob ? 11 : 14}px;">` +
       `<tr><th style="${th}text-align:left;"></th><th style="${th}">This week</th>` +
       `<th style="${th}${muted}">Previous week</th><th style="${th}${muted}">Average week</th></tr>` +
       wkRow('Excursions', excW, arrow(excW, pace && pace.exc), prev ? countExcursions(events, prevStart, weekStart) : '–', avgExc,
@@ -201,15 +217,16 @@
 
       // Etiketter med ledlinje i fältets färg. Placeringen är dynamisk: varje etikett hamnar på sidan av cirkeln där
       // dess fält ligger, hålls inom ringens höjd (tar ingen plats ovanför/under) och flyttas isär om de krockar.
-      c.font = 'bold 15px sans-serif';
+      const fs = isMobile() ? 12 : 15;                                  // etikettstorlek (mindre på mobil)
+      c.font = `bold ${fs}px sans-serif`;
       c.textBaseline = 'middle';
-      const gap = Math.max(6, R * 0.04), halfH = 19, yMax = R - halfH;
+      const gap = Math.max(6, R * 0.04), halfH = fs + 4, yMax = R - halfH;
       const labels = [];
       arcs.forEach((arc, i) => {
         if (!ch.getDataVisibility(i) || !total || !data[i]) return;
         // Fästpunkten väljs dynamiskt någonstans på själva tårtbiten: den vinkel inom biten som ligger närmast mitten
         // men inte för högt upp/långt ner, så att etiketten ryms inom ringens höjd.
-        const sMax = 0.72, mid = (arc.startAngle + arc.endAngle) / 2, span = arc.endAngle - arc.startAngle;
+        const sMax = Math.max(0.5, Math.min(0.9, (yMax - 10) / (R + gap))), mid = (arc.startAngle + arc.endAngle) / 2, span = arc.endAngle - arc.startAngle;
         const padA = Math.min(0.06, span / 4);
         let a = null, best = Infinity;
         for (let k = 0; k <= 72; k++) {
@@ -220,7 +237,8 @@
         const side = Math.abs(Math.cos(a)) < 0.01 ? (Math.sin(a) > 0 ? 1 : -1) : (Math.cos(a) > 0 ? 1 : -1);   // rakt upp -> vänster, rakt ner -> höger
         const x1 = cx + Math.cos(a) * (R + gap), y1 = cy + Math.sin(a) * (R + gap);
         const vs = (y1 - cy) >= 0 ? 1 : -1;
-        const want = (y1 - cy) + vs * Math.max(8, Math.min(R * 0.14, yMax - Math.abs(y1 - cy)));   // snett utåt, men inom ringens höjd
+        const room = yMax - Math.abs(y1 - cy);
+        const want = (y1 - cy) + vs * Math.max(0, Math.min(R * 0.14, room));                     // snett utåt så långt höjden räcker
         labels.push({ i, side, x1, y1, y: Math.max(-yMax, Math.min(yMax, want)) });
       });
       [1, -1].forEach(sd => {                                           // undvik överlapp mellan etiketter på samma sida
@@ -233,15 +251,21 @@
         }
       });
       labels.forEach(l => {
-        const y2 = cy + l.y, x2 = l.x1 + l.side * Math.max(8, Math.abs(y2 - l.y1));
+        const y2 = cy + l.y;
+        // Etikettens innersta hörn (närmast ringens mitt) måste ligga utanför ringen, annars täcker texten fältet:
+        // flytta därför etiketten sidledes tills den ligger fri från ringen på just den höjden.
+        const yIn = Math.max(0, Math.abs(l.y) - halfH);
+        const xRing = Math.sqrt(Math.max(0, (R + gap) ** 2 - yIn ** 2));
+        const xOff = Math.max(Math.abs(l.x1 - cx) + Math.max(8, Math.abs(y2 - l.y1)), xRing + 2);
+        const x2 = cx + l.side * xOff;
         c.strokeStyle = colors[l.i];
         c.lineWidth = 2;
         c.beginPath(); c.moveTo(l.x1, l.y1); c.lineTo(x2, y2); c.stroke();
         c.fillStyle = colors[l.i];
         c.textAlign = l.side > 0 ? 'left' : 'right';
         const tx = x2 + l.side * 6;
-        c.fillText(fmtHM(data[l.i]), tx, y2 - 9);
-        c.fillText(`(${(data[l.i] / total * 100).toFixed(1)}%)`, tx, y2 + 9);
+        c.fillText(fmtHM(data[l.i]), tx, y2 - fs * 0.6);
+        c.fillText(`(${(data[l.i] / total * 100).toFixed(1)}%)`, tx, y2 + fs * 0.6);
       });
 
       // Inre ring: utflykter. Ett varv = 3 utflykter (4 utflykter = 1 1/3 varv).
@@ -290,6 +314,9 @@
     const d = pie.data.datasets[0].data;
     const v = i => (pie.getDataVisibility(i) ? d[i] : 0);
     const tot = v(0) + v(1);
+    const mob = isMobile();                                         // mobil: smalare sidomarginal så att ringen får plats
+    pie.options.layout.padding = mob ? { top: 6, bottom: 6, left: 72, right: 72 } : { top: 10, bottom: 10, left: 130, right: 130 };
+    setWrapHeight(pie.canvas, 280);
     pie.options.rotation = 0;                                       // första tårtbiten (Time outside) startar vid 90° (klockan 12), medurs
     pie.update();
   }
@@ -354,13 +381,17 @@
       const c = ch.ctx;
       c.save();
       c.fillStyle = CONFIG.inkPrimary;
-      c.font = '11px sans-serif';
-      c.textAlign = 'center';
+      const horiz = ch.options.indexAxis === 'y';                       // liggande staplar (mobil): värdet vid stapelns ände
+      c.font = horiz ? '10px sans-serif' : '11px sans-serif';
+      c.textAlign = horiz ? 'left' : 'center';
+      c.textBaseline = horiz ? 'middle' : 'alphabetic';
       ch.data.datasets.forEach((d, i) => {
         if (!ch.isDatasetVisible(i)) return;
         ch.getDatasetMeta(i).data.forEach((bar, j) => {
           const v = d.data[j];
-          c.fillText(d._int ? String(v) : Number(v).toFixed(1), bar.x, bar.y - 4);
+          const txt = d._int ? String(v) : Number(v).toFixed(1);
+          if (horiz) c.fillText(txt, bar.x + 4, bar.y);
+          else c.fillText(txt, bar.x, bar.y - 4);
         });
       });
       c.restore();
@@ -387,7 +418,8 @@
   // Kryssa i/ur för att visa/dölja respektive kategori.
   function buildLegend(canvas, items, onToggle) {
     const box = document.createElement('div');
-    box.style.cssText = `display:flex;flex-wrap:wrap;gap:16px;margin-bottom:${CONFIG.legendGap}px;font-size:12px;color:${CONFIG.inkSecondary};`;
+    box.style.cssText = `display:flex;flex-wrap:wrap;gap:${isMobile() ? '6px 14px' : '16px'};margin-bottom:${CONFIG.legendGap}px;font-size:12px;color:${CONFIG.inkSecondary};`;
+    box.dataset.catLegend = canvas.id;
     items.forEach((it, i) => {
       const label = document.createElement('label');
       label.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;';
@@ -401,60 +433,84 @@
       box.appendChild(label);
     });
     const anchor = canvas.parentElement;                              // div med fast höjd runt canvas
+    anchor.parentElement.querySelectorAll(`[data-cat-legend="${canvas.id}"]`).forEach(n => n.remove());   // ersätt ev. gammal förklaring
     anchor.parentElement.insertBefore(box, anchor);
   }
+
+  let chartMode = null;                                              // true = mobil (liggande staplar), false = skrivbord
 
   function renderChart(events, nowMs) {
     const canvas = document.getElementById(CONFIG.chartCanvasId);
     if (!canvas || typeof Chart === 'undefined') return;
 
+    const mob = isMobile();
     const { labels, exc, inside, outside } = buildWeekData(events, nowMs);
     // Höger axel: multipel av 4 så att rutnätet linjerar med vänster axel (0–24 h, 4 intervall)
     const y1max = Math.max(4, Math.ceil(Math.max(...exc) / 4) * 4);
 
+    // Skrivbord: vertikala staplar (timmar till vänster, utflykter till höger). Mobil: liggande staplar, en rad per
+    // dag (timmar längst ner, utflykter längst upp), så att staplarna blir tjocka och läsbara i smalt fönster.
+    const idKey = mob ? 'xAxisID' : 'yAxisID', hAx = mob ? 'x' : 'y', eAx = mob ? 'x1' : 'y1';
     const datasets = [
-      { label: 'Time outside, hours (left axis)', data: outside, backgroundColor: CONFIG.colors.outside, yAxisID: 'y' },
-      { label: 'Time inside, hours (left axis)', data: inside, backgroundColor: CONFIG.colors.inside, yAxisID: 'y' },
-      { label: 'Number of excursions (right axis)', data: exc, backgroundColor: CONFIG.colors.excursions, yAxisID: 'y1', _int: true },
+      { label: `Time outside, hours (${mob ? 'bottom' : 'left'} axis)`, data: outside, backgroundColor: CONFIG.colors.outside, [idKey]: hAx },
+      { label: `Time inside, hours (${mob ? 'bottom' : 'left'} axis)`, data: inside, backgroundColor: CONFIG.colors.inside, [idKey]: hAx },
+      { label: `Number of excursions (${mob ? 'top' : 'right'} axis)`, data: exc, backgroundColor: CONFIG.colors.excursions, [idKey]: eAx, _int: true },
     ];
+    setWrapHeight(canvas, 540);
 
-    if (chart) {
+    if (chart && chartMode === mob) {
       chart.data.labels = labels;
       chart.data.datasets.forEach((ds, i) => { ds.data = datasets[i].data; });
-      chart.options.scales.y1.max = y1max;
-      chart.options.scales.y1.ticks.stepSize = y1max / 4;
+      chart.options.scales[eAx].max = y1max;
+      chart.options.scales[eAx].ticks.stepSize = y1max / 4;
       chart.update();
       return;
     }
+    if (chart) { chart.destroy(); chart = null; }                     // läget har bytts (mobil <-> skrivbord): bygg om
+    chartMode = mob;
 
     const axisTitle = text => ({ display: true, text, color: CONFIG.inkSecondary, font: { size: 11 } });
+    const tick = { color: CONFIG.inkSecondary, font: { size: 11 } };
+    const scales = mob ? {
+      y: { grid: { display: false }, ticks: tick },
+      x: {
+        position: 'bottom', min: 0, max: 24,
+        ticks: { ...tick, stepSize: 6 }, grid: { color: CONFIG.gridColor }, title: axisTitle('hours'),
+      },
+      x1: {
+        position: 'top', min: 0, max: y1max,
+        ticks: { ...tick, stepSize: y1max / 4 }, grid: { display: false }, title: axisTitle('excursions'),
+      },
+    } : {
+      x: { grid: { display: false }, ticks: tick },
+      y: {
+        position: 'left', min: 0, max: 24,
+        ticks: { stepSize: 6, color: CONFIG.inkSecondary, font: { size: 11 } },
+        grid: { color: CONFIG.gridColor },
+        title: axisTitle('hours'),
+      },
+      y1: {
+        position: 'right', min: 0, max: y1max,
+        ticks: { stepSize: y1max / 4, color: CONFIG.inkSecondary, font: { size: 11 } },
+        grid: { display: false },
+        title: axisTitle('excursions'),
+      },
+    };
     chart = new Chart(canvas, {
       type: 'bar',
       plugins: [valueLabels],
       data: { labels, datasets },
       options: {
+        indexAxis: mob ? 'y' : 'x',
         responsive: true,
         maintainAspectRatio: false,
-        layout: { padding: { top: 16 } },
+        layout: { padding: mob ? { top: 4, right: 26 } : { top: 16 } },
         plugins: {
           legend: { display: false },                                   // egen HTML-förklaring med ikryssningsrutor
         },
-        scales: {
-          x: { grid: { display: false }, ticks: { color: CONFIG.inkSecondary, font: { size: 11 } } },
-          y: {
-            position: 'left', min: 0, max: 24,
-            ticks: { stepSize: 6, color: CONFIG.inkSecondary, font: { size: 11 } },
-            grid: { color: CONFIG.gridColor },
-            title: axisTitle('hours'),
-          },
-          y1: {
-            position: 'right', min: 0, max: y1max,
-            ticks: { stepSize: y1max / 4, color: CONFIG.inkSecondary, font: { size: 11 } },
-            grid: { display: false },
-            title: axisTitle('excursions'),
-          },
-        },
-        datasets: { bar: { borderRadius: 4, maxBarThickness: 22 } },
+        scales,
+        datasets: { bar: mob ? { borderRadius: 3, maxBarThickness: 16, barPercentage: 0.92, categoryPercentage: 0.86 }
+                             : { borderRadius: 4, maxBarThickness: 22 } },
       },
     });
     buildLegend(canvas, chart.data.datasets.map(ds => ({ label: ds.label, color: ds.backgroundColor })), (i, on) => {
@@ -494,6 +550,14 @@
       sec.style.marginTop = Math.max(0, baselineOf(e) - baselineOf(h)) + 'px';
   }
 
+  // Mobil: rubrik + statistik får hela bredden (ingen 2,5 cm-marginal) och tätare avstånd
+  function applyHeaderLayout() {
+    const w = document.getElementById('cat-wrap');
+    if (!w) return;
+    w.style.width = isMobile() ? '100%' : 'calc(100% - 2.5cm)';
+    w.style.gap = isMobile() ? '16px' : '40px';
+  }
+
   function buildHeader() {
     if (headerBuilt || document.getElementById('cat-head')) return;
     const stats = document.getElementById(CONFIG.statsContainerId);
@@ -502,6 +566,7 @@
     const oldHeading = prev && /^H[1-6]$/.test(prev.tagName) && /statistics/i.test(prev.textContent) ? prev : null;
 
     const wrap = document.createElement('div');
+    wrap.id = 'cat-wrap';
     wrap.style.cssText = 'display:flex;flex-wrap:wrap;gap:40px;align-items:flex-start;justify-content:center;width:calc(100% - 2.5cm);margin:0 auto;';
     const head = document.createElement('header');
     head.id = 'cat-head';
@@ -510,7 +575,7 @@
       '<div><div id="cat-eyebrow" style="font-weight:700;display:inline-block;font-size:21px;letter-spacing:.08em;margin-right:-.08em;color:#666666;">Cat ObServer</div><br>' +
       '<div id="cat-name" style="display:inline-block;font-size:34px;font-weight:700;margin:0;line-height:1.15;color:#666666;">MAX</div></div>' +
       `<img src="${CONFIG.catImageUrl}" alt="Max, a tabby cat" style="display:block;margin:0 auto;width:200px;height:auto;border-radius:14px;background:#fff;flex:none;">` +
-      `<div id="${CONFIG.ageElementId}" style="white-space:nowrap;align-self:center;width:100%;text-align:center;padding-left:.08em;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;opacity:.65;"></div>`;
+      `<div id="${CONFIG.ageElementId}" style="white-space:nowrap;align-self:center;width:100%;text-align:center;position:relative;left:-5px;font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;opacity:.65;"></div>`;
 
     const sec = document.createElement('section');
     sec.id = 'cat-stats-col';
@@ -549,6 +614,7 @@
   // ---------- Publikt API ----------
   function refresh() {
     buildHeader();
+    applyHeaderLayout();
     const events = readEvents();
     const lastTs = events.length ? events[events.length - 1].ts : 0;
     const nowMs = Math.max(Date.now(), lastTs);                      // skydd mot klockskillnad
@@ -564,5 +630,11 @@
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
     setInterval(refresh, CONFIG.refreshMs);
+    // Rita om när fönstrets bredd ändras (t.ex. vrida mobilen eller ändra fönsterstorlek)
+    let lastW = window.innerWidth, timer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { if (window.innerWidth !== lastW) { lastW = window.innerWidth; refresh(); } }, 150);
+    });
   });
 })();
