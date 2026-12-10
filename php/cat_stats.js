@@ -190,6 +190,8 @@
   // Inre ring: antal utflykter, där ett helt varv = 3 utflykter. Siffran i mitten visar antalet.
   let pie = null;
   let pieExcursions = 0;
+  let pieRaw = [0, 0];                                               // tid ute / inne idag (ms)
+  const pieVis = [true, true];                                       // vilka tårtbitar som är synliga (förklaringens rutor)
   let pieRingVisible = true;
   let pieBg = '#ffffff';
   const EXC_PER_LAP = 3;
@@ -212,7 +214,7 @@
       const cx = arcs[0].x, cy = arcs[0].y, R = arcs[0].outerRadius;
       const data = ch.data.datasets[0].data;
       const colors = ch.data.datasets[0].backgroundColor;
-      const total = data.reduce((a, v, i) => a + (ch.getDataVisibility(i) ? v : 0), 0);
+      const total = data[0] + data[1];                                // ute + inne (andel i etiketterna räknas på tid som gått)
       c.save();
 
       // Etiketter med ledlinje i fältets färg. Placeringen är dynamisk: varje etikett hamnar på sidan av cirkeln där
@@ -223,7 +225,7 @@
       const gap = Math.max(6, R * 0.04), halfH = fs + 4, yMax = R - halfH;
       const labels = [];
       arcs.forEach((arc, i) => {
-        if (!ch.getDataVisibility(i) || !total || !data[i]) return;
+        if (i > 1 || !total || !data[i]) return;                         // ingen etikett för den tomma delen av dygnet
         // Fästpunkten väljs dynamiskt någonstans på själva tårtbiten: den vinkel inom biten som ligger närmast mitten
         // men inte för högt upp/långt ner, så att etiketten ryms inom ringens höjd.
         const sMax = Math.max(0.5, Math.min(0.9, (yMax - 10) / (R + gap))), mid = (arc.startAngle + arc.endAngle) / 2, span = arc.endAngle - arc.startAngle;
@@ -310,10 +312,15 @@
   };
 
   // Roterar donuten så att Time outside har sin mitt nere till höger (Time inside hamnar då uppe till vänster)
+  // Yttre ringen: ett helt varv = ett dygn (24 h). Tårtbitarna (ute, inne) växer allteftersom dygnet går; resten av
+  // varvet (tid som inte har hänt än) är tom. Dold tårtbit blir 0 i stället för att resten skalas om.
+  function pieData() {
+    const rest = Math.max(0, DAY - pieRaw[0] - pieRaw[1]);
+    return [pieVis[0] ? pieRaw[0] : 0, pieVis[1] ? pieRaw[1] : 0, rest];
+  }
+
   function updatePie() {
-    const d = pie.data.datasets[0].data;
-    const v = i => (pie.getDataVisibility(i) ? d[i] : 0);
-    const tot = v(0) + v(1);
+    pie.data.datasets[0].data = pieData();
     const mob = isMobile();                                         // mobil: smalare sidomarginal så att ringen får plats
     pie.options.layout.padding = mob ? { top: 6, bottom: 6, left: 72, right: 72 } : { top: 10, bottom: 10, left: 130, right: 130 };
     setWrapHeight(pie.canvas, 280);
@@ -328,10 +335,10 @@
     const valid = events.filter(e => e.state !== 'UNKNOWN');
     const t = timeInStates(valid, dayStart(nowMs), nowMs);
     pieExcursions = countExcursions(events, dayStart(nowMs), nowMs + 1);
-    const data = [t.outside, t.inside];
+    pieRaw = [t.outside, t.inside];
+    const data = pieData();
 
     if (pie) {
-      pie.data.datasets[0].data = data;
       updatePie();
       return;
     }
@@ -341,10 +348,10 @@
       type: 'doughnut',
       plugins: [pieDonut],
       data: {
-        labels: ['Time outside today', 'Time inside today'],
+        labels: ['Time outside today', 'Time inside today', 'Rest of the day'],
         datasets: [{
           data,
-          backgroundColor: [CONFIG.colors.outside, CONFIG.colors.inside],
+          backgroundColor: [CONFIG.colors.outside, CONFIG.colors.inside, 'rgba(128,128,128,0.15)'],   // sista = tomma delen av dygnet
           borderColor: pieBg,
           borderWidth: 3,
         }],
@@ -357,17 +364,17 @@
         layout: { padding: { top: 10, bottom: 10, left: 130, right: 130 } },
         plugins: {
           legend: { display: false },                                 // egen HTML-förklaring med ikryssningsrutor
-          tooltip: { callbacks: { label: ctx => `${ctx.label}: ${fmtDur(ctx.parsed)}` } },
+          tooltip: { filter: item => item.dataIndex < 2, callbacks: { label: ctx => `${ctx.label}: ${fmtDur(ctx.parsed)}` } },
         },
       },
     });
     updatePie();
     const colors = pie.data.datasets[0].backgroundColor;
-    const items = pie.data.labels.map((label, i) => ({ label, color: colors[i] }));
+    const items = pie.data.labels.slice(0, 2).map((label, i) => ({ label, color: colors[i] }));
     items.push({ label: `Number of excursions today (1 circle = ${EXC_PER_LAP} excursions)`, color: CONFIG.colors.excursionsStrong });
     buildLegend(canvas, items, (i, on) => {
       if (i === items.length - 1) pieRingVisible = on;               // inre ringen och siffran i mitten
-      else if (pie.getDataVisibility(i) !== on) pie.toggleDataVisibility(i);
+      else pieVis[i] = on;
       updatePie();
     });
   }
