@@ -137,7 +137,8 @@
 
 <!-- Chart.js must load before cat_stats.js -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
-<script src="cat_stats.js"></script>
+<!-- ?v=... makes the browser reload cat_stats.js whenever the file changes (avoids an old cached copy) -->
+<script src="cat_stats.js?v=<?php echo filemtime(__DIR__ . '/cat_stats.js'); ?>"></script>
 
 <script>
 async function loadData() {
