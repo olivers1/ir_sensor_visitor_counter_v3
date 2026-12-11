@@ -12,6 +12,9 @@
     birthDate: [2020, 1, 25],           // Max födelsedag: år, månad, dag
     catImageUrl: 'max_the_cat.jpeg',         // bild på katten (hämtas bara om sidan saknar eget header-element)
     ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
+    weatherEnabled: true,               // visa väder (kräver weather-widget.js bredvid sidan)
+    weatherScriptUrl: 'weather-widget.js',
+    weatherRefreshMs: 30 * 60 * 1000,   // hur ofta vädret hämtas om (SMHI uppdaterar timvis)
     refreshMs: 10000,                   // automatisk uppdatering (ms): var 10:e sekund
     mobileMaxWidth: 640,                // fönsterbredd (px) som räknas som mobil: då används mobilanpassad layout
     colors: {
@@ -299,13 +302,28 @@
           c.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2);
           c.stroke();
         });
-        c.fillStyle = CONFIG.inkPrimary;
+        // Etikett i mitten, samma stil som etiketterna runt yttre ringen: fet text i samma mörkgrå färg som delen
+        // av inre ringen som överstiger 3 utflykter, med en ledlinje till inre ringen ("2 excursions" / "1 excursion").
+        const grey = CONFIG.colors.excursionsOver;
+        const fsx = isMobile() ? 12 : 15;
+        const txt = `${n} ${n === 1 ? 'excursion' : 'excursions'}`;
+        c.font = `bold ${fsx}px sans-serif`;
         c.textAlign = 'center';
         c.textBaseline = 'middle';
-        c.font = `bold ${Math.round(R * 0.3)}px sans-serif`;
-        c.fillText(String(n), cx, cy - R * 0.08);
-        c.font = `bold ${Math.round(R * 0.11)}px sans-serif`;
-        c.fillText(n === 1 ? 'excursion' : 'excursions', cx, cy + R * 0.17);
+        c.fillStyle = grey;
+        c.fillText(txt, cx, cy);
+        // Ledlinjen pekar på mitten av den senast ritade delen av inre ringen (utan utflykter: snett nedåt höger)
+        const lastFrac = n > EXC_PER_LAP ? frac : f1;
+        const aL = n === 0 ? Math.PI / 4 : a0 + Math.PI * lastFrac;
+        const dx = Math.cos(aL), dy = Math.sin(aL);
+        const tw = c.measureText(txt).width;
+        const tRay = Math.min((tw / 2 + 5) / Math.max(Math.abs(dx), 1e-6), (fsx / 2 + 5) / Math.max(Math.abs(dy), 1e-6));
+        const eRay = r1 - Math.max(4, R * 0.04);                                                // litet avstånd till ringen
+        if (eRay > tRay + 4) {
+          c.strokeStyle = grey;
+          c.lineWidth = 2;
+          c.beginPath(); c.moveTo(cx + dx * tRay, cy + dy * tRay); c.lineTo(cx + dx * eRay, cy + dy * eRay); c.stroke();
+        }
       }
       c.restore();
     },
@@ -408,17 +426,18 @@
   function buildWeekData(events, nowMs) {
     const valid = events.filter(e => e.state !== 'UNKNOWN');
     const todayStart = dayStart(nowMs);
-    const labels = [], exc = [], inside = [], outside = [];
+    const labels = [], dates = [], exc = [], inside = [], outside = [];
     for (let d = 6; d >= 0; d--) {
       const from = todayStart - d * DAY;
       const to = Math.min(from + DAY, nowMs);                       // dagens stapel räknas fram till nu
       const t = timeInStates(valid, from, to);
       labels.push(`${WEEKDAYS[shifted(from).getUTCDay()]} ${fmtDM(from)}`);
+      dates.push(shifted(from).toISOString().slice(0, 10));
       exc.push(countExcursions(events, from, from + DAY));
       inside.push(Math.round(t.inside / 3.6e5) / 10);               // timmar, 1 decimal
       outside.push(Math.round(t.outside / 3.6e5) / 10);
     }
-    return { labels, exc, inside, outside };
+    return { labels, dates, exc, inside, outside };
   }
 
   // HTML-förklaring med ikryssningsrutor (ingen färgad ruta): rutans färg = stapelns/tårtbitens färg.
@@ -451,7 +470,8 @@
     if (!canvas || typeof Chart === 'undefined') return;
 
     const mob = isMobile();
-    const { labels, exc, inside, outside } = buildWeekData(events, nowMs);
+    const { labels, dates, exc, inside, outside } = buildWeekData(events, nowMs);
+    weekDates = dates;
     // Höger axel: multipel av 4 så att rutnätet linjerar med vänster axel (0–24 h, 4 intervall)
     const y1max = Math.max(4, Math.ceil(Math.max(...exc) / 4) * 4);
 
@@ -468,6 +488,7 @@
     if (chart && chartMode === mob) {
       chart.data.labels = labels;
       chart.data.datasets.forEach((ds, i) => { ds.data = datasets[i].data; });
+      chart.options.layout.padding.right = mob ? 26 + (weatherDays ? WX_COL : 0) : 0;
       chart.options.scales[eAx].max = y1max;
       chart.options.scales[eAx].ticks.stepSize = y1max / 4;
       chart.update();
@@ -475,6 +496,8 @@
     }
     if (chart) { chart.destroy(); chart = null; }                     // läget har bytts (mobil <-> skrivbord): bygg om
     chartMode = mob;
+    document.querySelectorAll('[data-cat-wx]').forEach(n => n.remove());
+    wxKey = '';
 
     const axisTitle = text => ({ display: true, text, color: CONFIG.inkSecondary, font: { size: 11 } });
     const tick = { color: CONFIG.inkSecondary, font: { size: 11 } };
@@ -505,13 +528,13 @@
     };
     chart = new Chart(canvas, {
       type: 'bar',
-      plugins: [valueLabels],
+      plugins: [valueLabels, wxPlugin],
       data: { labels, datasets },
       options: {
         indexAxis: mob ? 'y' : 'x',
         responsive: true,
         maintainAspectRatio: false,
-        layout: { padding: mob ? { top: 4, right: 26 } : { top: 16 } },
+        layout: { padding: mob ? { top: 4, right: 26 + (weatherDays ? WX_COL : 0) } : { top: 16 } },
         plugins: {
           legend: { display: false },                                   // egen HTML-förklaring med ikryssningsrutor
         },
@@ -618,6 +641,128 @@
     el.textContent = `${u(y, 'year')}, ${u(m, 'month')}, ${u(d, 'day')}`;
   }
 
+  // ---------- Väder (weather-widget.js) ----------
+  // Vädret hämtas med WeatherWidget.load() och ritas så att varje dag får sin väderruta exakt i linje med dagens staplar:
+  // skrivbord = en rad direkt under stapeldiagrammet, mobil = en kolumn till höger om de liggande staplarna.
+  const WX_COL = 96;                                   // mobil: bredd (px) på väderkolumnen
+  let weatherDays = null, weatherLoading = false, weatherLast = 0, weatherVer = 0, wxKey = '', weekDates = [];
+
+  function wxStyle() {
+    if (document.getElementById('cat-wx-style')) return;
+    const st = document.createElement('style');
+    st.id = 'cat-wx-style';
+    st.textContent =
+      '.cw-strip{display:flex;margin-top:2px}.cw-gut{flex:none;font-size:11px;color:var(--ww-muted);display:flex;align-items:center;justify-content:center}' +
+      '.cw-cells{display:flex;flex:none}' +
+      '.cw-cell{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;gap:3px;padding:4px 2px 2px;border-left:1px solid rgba(0,0,0,.08);text-align:center;box-sizing:border-box}' +
+      '.cw-cell:first-child{border-left:0}' +
+      '.cw .ww-ic,.cw-strip .ww-ic{font-size:26px;width:36px;height:30px}' +
+      '.cw-t{font-size:11px;color:var(--ww-muted)}.cw-tx{font-size:15px;font-weight:600}.cw-tn{font-size:12px;color:var(--ww-muted)}' +
+      '.cw-w{font-size:11px;color:var(--ww-muted);display:flex;align-items:center;gap:2px;white-space:nowrap}' +
+      '.cw-ar{font-size:14px;color:var(--ww-accent);display:inline-block}' +
+      '.cw-lb{font-size:11px;font-weight:400;color:var(--ww-muted);margin-right:5px}' +
+      '.cw-cap{font-size:11px;color:var(--ww-muted);margin-top:6px}' +
+      '.cw-mob{position:absolute;display:flex;align-items:center;gap:4px;box-sizing:border-box;padding:0 2px;border-top:1px solid rgba(0,0,0,.06)}' +
+      '.cw-mob .ww-ic{font-size:22px;width:26px;height:26px;flex:none}.cw-mob .cw-tx{font-size:12px}' +
+      '.cw-mob .ww-p{font-size:11px;padding:0 5px}';
+    document.head.appendChild(st);
+  }
+
+  function wxCell(r, mob) {
+    const WW = window.WeatherWidget, f = WW.fmt;
+    if (!r) return mob ? '' : '<div class="cw-t">–</div>';
+    const wet = r.prec > 0 ? ' wet' : '';
+    const arrow = `<span class="cw-ar" style="transform:rotate(${Math.round((r.dir + 180) % 360)}deg)"><i class="ti ti-arrow-up" aria-hidden="true"></i></span>`;
+    if (mob) {
+      return `<span class="ww-ic" title="${r.text}">${WW.icons[r.icon]}</span><div>` +
+        `<div class="cw-tx">${f(r.tmax)}° <span class="cw-tn">${f(r.tmin)}°</span></div>` +
+        `<div class="cw-w">${arrow}${f(r.wind)} m/s</div><span class="ww-p${wet}">${f(r.prec)} mm</span></div>`;
+    }
+    return `<div class="ww-ic" title="${r.text}">${WW.icons[r.icon]}</div><div class="cw-t">${r.text}</div>` +
+      `<div class="cw-tx"><span class="cw-lb">max</span>${f(r.tmax)}°</div><div class="cw-tn"><span class="cw-lb">min</span>${f(r.tmin)}°</div>` +
+      `<div class="cw-w">${arrow}${f(r.wind)} m/s</div><span class="ww-p${wet}">${f(r.prec)} mm</span>`;
+  }
+
+  // Placerar vädret under/bredvid stapeldiagrammet utifrån diagrammets egen rityta (chartArea). Körs efter varje layout.
+  function layoutWeather(c) {
+    if (!c || !c.chartArea || !window.WeatherWidget) return;
+    const canvas = c.canvas, wrap = canvas.parentElement, ca = c.chartArea, mob = isMobile();
+    const key = [mob, weatherVer, Math.round(ca.left), Math.round(ca.right), Math.round(ca.top), Math.round(ca.bottom), Math.round(c.width)].join();
+    if (key === wxKey) return;
+    wxKey = key;
+    document.querySelectorAll('[data-cat-wx]').forEach(n => n.remove());
+    if (!weatherDays) return;
+    wxStyle();
+    const byDate = {};
+    weatherDays.forEach(d => { byDate[d.date] = d; });
+    const mk = (tag, cls) => { const e = document.createElement(tag); e.className = cls; e.dataset.catWx = '1'; return e; };
+    let last = wrap;
+    if (!mob) {
+      const strip = mk('div', 'ww cw-strip');
+      const gut = mk('div', 'cw-gut');
+      gut.removeAttribute('data-cat-wx');
+      gut.style.width = (canvas.offsetLeft + ca.left) + 'px';
+      gut.textContent = 'Weather';
+      const cells = document.createElement('div');
+      cells.className = 'cw-cells';
+      cells.style.width = (ca.right - ca.left) + 'px';
+      weekDates.forEach(d => {
+        const cell = document.createElement('div');
+        cell.className = 'cw-cell';
+        cell.innerHTML = wxCell(byDate[d], false);
+        cells.appendChild(cell);
+      });
+      strip.append(gut, cells);
+      wrap.parentElement.insertBefore(strip, wrap.nextSibling);
+      last = strip;
+    } else {
+      const rowH = (ca.bottom - ca.top) / weekDates.length;
+      const ov = mk('div', 'ww');
+      ov.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;';
+      weekDates.forEach((d, i) => {
+        const cell = document.createElement('div');
+        cell.className = 'cw-mob';
+        cell.style.cssText = `left:${c.width - WX_COL}px;top:${ca.top + i * rowH}px;width:${WX_COL}px;height:${rowH}px;`;
+        cell.innerHTML = wxCell(byDate[d], true);
+        ov.appendChild(cell);
+      });
+      wrap.appendChild(ov);
+    }
+    const cap = mk('div', 'ww cw-cap');
+    cap.textContent = 'Weather: SMHI observations, station Gothenburg (today so far).';
+    last.parentElement.insertBefore(cap, last.nextSibling);
+  }
+  const wxPlugin = { id: 'wxLayout', afterLayout: c => layoutWeather(c) };
+
+  function loadWeatherScript(cb) {
+    if (window.WeatherWidget) return cb();
+    const s = document.createElement('script');
+    s.src = CONFIG.weatherScriptUrl;
+    s.onload = cb;
+    s.onerror = () => { weatherLoading = false; };
+    document.head.appendChild(s);
+  }
+
+  function renderWeather() {
+    if (!CONFIG.weatherEnabled || weatherLoading) return;
+    if (Date.now() - weatherLast < CONFIG.weatherRefreshMs) return;   // vädret ändras långsamt: uppdatera sällan
+    weatherLast = Date.now() - CONFIG.weatherRefreshMs + 5 * 60 * 1000;   // vid fel: försök igen om 5 min
+    weatherLoading = true;
+    loadWeatherScript(() => {
+      window.WeatherWidget.load({ days: 7, includeToday: true, timeZone: 'Europe/Stockholm' })
+        .then(days => {
+          if (!days || !days.length) return;
+          weatherDays = days; weatherLast = Date.now(); weatherVer++;
+          if (chart) {
+            if (isMobile()) chart.options.layout.padding.right = 26 + WX_COL;
+            chart.update();
+          }
+        })
+        .catch(() => {})
+        .finally(() => { weatherLoading = false; });
+    });
+  }
+
   // ---------- Publikt API ----------
   function refresh() {
     buildHeader();
@@ -630,9 +775,11 @@
     renderPie(events, nowMs);
     renderChart(events, nowMs);
     fitHeader();
+    renderWeather();
   }
 
-  window.CatStats = { refresh };
+  // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
+  window.CatStats = { refresh, version: '2026-12-11 max/min' };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
