@@ -12,6 +12,8 @@
     birthDate: [2020, 1, 25],           // Max födelsedag: år, månad, dag
     catImageUrl: 'max_the_cat.jpeg',         // bild på katten (hämtas bara om sidan saknar eget header-element)
     ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
+    trendEnabled: true,                 // visa trendlinjerna "Time Outside and Inside Over Time" under veckodiagrammet
+    trendCanvasId: 'cat-trend-chart',   // valfri egen <canvas>; annars skapas sektionen av skriptet
     weatherEnabled: true,               // visa väder (kräver weather-widget.js bredvid sidan)
     weatherScriptUrl: 'weather-widget.js',
     weatherRefreshMs: 30 * 60 * 1000,   // hur ofta vädret hämtas om (SMHI uppdaterar timvis)
@@ -641,6 +643,124 @@
     el.textContent = `${u(y, 'year')}, ${u(m, 'month')}, ${u(d, 'day')}`;
   }
 
+  // ---------- Trendlinjer: tid utomhus och inomhus över tid (ett gemensamt diagram) ----------
+  // Per hel dag (första och sista, ofullständiga dygnen utelämnas): ett 7-dagars glidande medelvärde och en
+  // linjär trendlinje (minsta kvadrat) över hela perioden, för både utomhus och inomhus. Sektionen skapas av skriptet
+  // om sidan saknar canvas-elementet.
+  let trendChart = null;
+  const TRENDS = [
+    { key: 'outside', name: 'Outside', color: () => CONFIG.colors.outside },
+    { key: 'inside', name: 'Inside', color: () => CONFIG.colors.inside },
+  ];
+
+  function buildTrend(events, nowMs, key) {
+    const valid = events.filter(e => e.state !== 'UNKNOWN');
+    if (!valid.length) return null;
+    const first = dayStart(valid[0].ts) + DAY;                       // första hela dygnet
+    const todayStart = dayStart(nowMs);
+    const labels = [], daily = [];
+    for (let from = first; from < todayStart; from += DAY) {
+      labels.push(fmtDM(from));
+      daily.push(Math.round(timeInStates(valid, from, from + DAY)[key] / 3.6e5) / 10);
+    }
+    const n = daily.length;
+    if (n < 2) return null;
+    const avg = daily.map((_, i) => {
+      if (i < 6) return null;
+      let s = 0; for (let k = i - 6; k <= i; k++) s += daily[k];
+      return Math.round(s / 7 * 10) / 10;
+    });
+    // linjär regression y = a + b*x
+    let sx = 0, sy = 0, sxx = 0, sxy = 0;
+    daily.forEach((y, x) => { sx += x; sy += y; sxx += x * x; sxy += x * y; });
+    const b = (n * sxy - sx * sy) / (n * sxx - sx * sx || 1), a = (sy - b * sx) / n;
+    const trend = daily.map((_, x) => Math.round((a + b * x) * 10) / 10);
+    return { labels, daily, avg, trend, perWeek: b * 7, days: n };
+  }
+
+  // Y-axelns max: närmaste multipel av 4 över högsta värdet (minst 8), så att rutnätet får 4 jämna steg
+  const trendMax = ds => Math.min(24, Math.max(8, Math.ceil((Math.max(...ds.flatMap(d => [...d.avg.filter(v => v !== null), ...d.trend])) + 0.5) / 4) * 4));
+
+  function ensureTrendBox() {
+    let canvas = document.getElementById(CONFIG.trendCanvasId);
+    if (canvas) return canvas;
+    const base = document.getElementById(CONFIG.chartCanvasId);
+    const anchor = base && (base.closest('.card') || base.parentElement.parentElement);
+    if (!anchor || !anchor.parentNode) return null;
+    const h = document.createElement('h2');
+    h.textContent = 'Time Outside and Inside Over Time';
+    const card = document.createElement('div');
+    card.className = 'card';
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'position:relative;height:300px;';
+    canvas = document.createElement('canvas');
+    canvas.id = CONFIG.trendCanvasId;
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', 'Hours outside and inside per day over time: 7-day averages and linear trends');
+    wrap.appendChild(canvas);
+    card.appendChild(wrap);
+    anchor.parentNode.insertBefore(card, anchor.nextSibling);
+    anchor.parentNode.insertBefore(h, card);
+    return canvas;
+  }
+
+  function renderTrend(events, nowMs) {
+    if (!CONFIG.trendEnabled || typeof Chart === 'undefined') return;
+    const canvas = ensureTrendBox();
+    if (!canvas) return;
+    const ds = TRENDS.map(T => buildTrend(events, nowMs, T.key));
+    const card = canvas.parentElement.parentElement;
+    let cap = card.querySelector('[data-cat-trend-cap]');
+    if (!cap) {
+      cap = document.createElement('div');
+      cap.dataset.catTrendCap = '1';
+      cap.style.cssText = `font-size:12px;color:${CONFIG.inkSecondary};margin-top:8px;`;
+      card.appendChild(cap);
+    }
+    if (ds.some(d => !d)) { cap.textContent = 'Not enough data yet (needs at least two full days).'; return; }
+    const fw = d => `${d.perWeek >= 0 ? '+' : '−'}${Math.abs(d.perWeek).toFixed(1)} h per week`;
+    cap.textContent = `Linear trend over ${ds[0].days} days: outside ${fw(ds[0])}, inside ${fw(ds[1])}.`;
+    setWrapHeight(canvas, 260);
+    const ym = trendMax(ds);
+    if (trendChart) {
+      trendChart.data.labels = ds[0].labels;
+      ds.forEach((d, i) => { trendChart.data.datasets[2 * i].data = d.avg; trendChart.data.datasets[2 * i + 1].data = d.trend; });
+      trendChart.options.scales.y.max = ym;
+      trendChart.options.scales.y.ticks.stepSize = ym / 4;
+      trendChart.update();
+      return;
+    }
+    const tick = { color: CONFIG.inkSecondary, font: { size: 11 } };
+    const datasets = [];
+    TRENDS.forEach((T, i) => {
+      const col = T.color();
+      datasets.push({ label: `${T.name}, 7-day average`, data: ds[i].avg, borderColor: col, backgroundColor: col, borderWidth: 3, pointRadius: 0, pointHoverRadius: 4, tension: 0.1 });
+      datasets.push({ label: `${T.name}, linear trend`, data: ds[i].trend, borderColor: col, backgroundColor: col, borderWidth: 2, borderDash: [6, 5], pointRadius: 0, pointHoverRadius: 0 });
+    });
+    trendChart = new Chart(canvas, {
+      type: 'line',
+      data: { labels: ds[0].labels, datasets },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        layout: { padding: { top: 8, right: 8 } },
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { display: false }, ticks: { ...tick, maxRotation: 0, autoSkip: true, maxTicksLimit: isMobile() ? 5 : 10 } },
+          y: {
+            min: 0, max: ym, ticks: { ...tick, stepSize: ym / 4 }, grid: { color: CONFIG.gridColor },
+            title: { display: true, text: 'hours', color: CONFIG.inkSecondary, font: { size: 11 } },
+          },
+        },
+      },
+    });
+    buildLegend(canvas, datasets.map(d => ({ label: d.label, color: d.borderColor })), (i, on) => {
+      trendChart.setDatasetVisibility(i, on);
+      trendChart.update();
+    });
+  }
+
   // ---------- Väder (weather-widget.js) ----------
   // Vädret hämtas med WeatherWidget.load() och ritas så att varje dag får sin väderruta exakt i linje med dagens staplar:
   // skrivbord = en rad direkt under stapeldiagrammet, mobil = en kolumn till höger om de liggande staplarna.
@@ -774,12 +894,13 @@
     renderStats(events, nowMs);
     renderPie(events, nowMs);
     renderChart(events, nowMs);
+    renderTrend(events, nowMs);
     fitHeader();
     renderWeather();
   }
 
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: '2026-12-11 max/min' };
+  window.CatStats = { refresh, version: '2026-12-11 trend ute+inne samma graf' };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
