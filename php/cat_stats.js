@@ -12,6 +12,7 @@
     birthDate: [2020, 1, 25],           // Max födelsedag: år, månad, dag
     catImageUrl: 'max_the_cat.jpeg',         // bild på katten (hämtas bara om sidan saknar eget header-element)
     ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
+    showVersion: true,                  // visa versionsnumret längst upp till höger
     trendEnabled: true,                 // visa trendlinjerna "Time Outside and Inside Over Time" under veckodiagrammet
     trendCanvasId: 'cat-trend-chart',   // valfri egen <canvas>; annars skapas sektionen av skriptet
     weatherEnabled: true,               // visa väder (kräver weather-widget.js bredvid sidan)
@@ -186,8 +187,15 @@
         pace ? `Average at this point of the week: ${fmtDurMin(pace.inn)}` : '') +
       `</table></div>`;
 
+    // Förklaring av symbolerna i kolumnen "This week" (visas när det finns en snittvecka att jämföra med)
+    const weekLegend = pace
+      ? `<div style="font-size:${mob ? 10.5 : 12}px;opacity:.6;margin-top:8px;line-height:1.5;">` +
+        `<div><span style="white-space:nowrap;">▲ above average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">▼ below average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">≈ about average (within ±10&nbsp;%)</span></div>` +
+        `<div>Compared with an average week at the same point of the week.</div></div>`
+      : '';
+
     const footer = `<div style="font-size:12px;opacity:.6;margin-top:10px;">Updated ${fmtClock(nowMs)}, ${fmtDate(nowMs)}</div>`;
-    el.innerHTML = statusCard + todayRow + weekTable + footer;
+    el.innerHTML = statusCard + todayRow + weekTable + weekLegend + footer;
   }
 
   // ---------- Cirkeldiagram (idag) ----------
@@ -196,6 +204,9 @@
   let pie = null;
   let pieExcursions = 0;
   let pieRaw = [0, 0];                                               // tid ute / inne idag (ms)
+  let pieOrder = [0, 1];                                             // ordning på tårtbitarna i varvet (0 = ute, 1 = inne); den som katten är i just nu kommer först
+  const PIE_LABELS = ['Time outside today', 'Time inside today'];
+  const pieColors = () => [CONFIG.colors.outside, CONFIG.colors.inside];
   const pieVis = [true, true];                                       // vilka tårtbitar som är synliga (förklaringens rutor)
   let pieRingVisible = true;
   let pieBg = '#ffffff';
@@ -313,13 +324,31 @@
         c.textAlign = 'center';
         c.textBaseline = 'middle';
         c.fillStyle = grey;
-        c.fillText(txt, cx, cy);
+        // Mobil: ryms inte hela texten i hålet i mitten delas den upp på två rader (siffran överst, "excursions" under)
+        const word = n === 1 ? 'excursion' : 'excursions';
+        const lh = fsx * 1.2;
+        const split = isMobile() && c.measureText(txt).width > 2 * r1 - 10;
+        if (split) {
+          c.fillText(String(n), cx, cy - lh / 2);
+          c.fillText(word, cx, cy + lh / 2);
+        } else {
+          c.fillText(txt, cx, cy);
+        }
         // Ledlinjen pekar på mitten av den senast ritade delen av inre ringen (utan utflykter: snett nedåt höger)
         const lastFrac = n > EXC_PER_LAP ? frac : f1;
-        const aL = n === 0 ? Math.PI / 4 : a0 + Math.PI * lastFrac;
+        let aL = n === 0 ? Math.PI / 4 : a0 + Math.PI * lastFrac;
+        if (split && n > 0 && lastFrac * Math.PI * 2 > 0.4) {
+          // Tvåradig etikett är hög och smal: peka mer lodrätt (inom den ritade delen av ringen) så att linjen får plats
+          let bestS = -1;
+          for (let k = 0; k <= 30; k++) {
+            const t = a0 + 0.2 + (Math.PI * 2 * lastFrac - 0.4) * k / 30;
+            if (Math.abs(Math.sin(t)) > bestS) { bestS = Math.abs(Math.sin(t)); aL = t; }
+          }
+        }
         const dx = Math.cos(aL), dy = Math.sin(aL);
-        const tw = c.measureText(txt).width;
-        const tRay = Math.min((tw / 2 + 5) / Math.max(Math.abs(dx), 1e-6), (fsx / 2 + 5) / Math.max(Math.abs(dy), 1e-6));
+        const tw = split ? c.measureText(word).width : c.measureText(txt).width;
+        const th = split ? lh / 2 + fsx / 2 : fsx / 2;                                                       // halva textblockets höjd
+        const tRay = Math.min((tw / 2 + 4) / Math.max(Math.abs(dx), 1e-6), (th + 4) / Math.max(Math.abs(dy), 1e-6));
         const eRay = r1 - Math.max(4, R * 0.04);                                                // litet avstånd till ringen
         if (eRay > tRay + 4) {
           c.strokeStyle = grey;
@@ -336,11 +365,15 @@
   // varvet (tid som inte har hänt än) är tom. Dold tårtbit blir 0 i stället för att resten skalas om.
   function pieData() {
     const rest = Math.max(0, DAY - pieRaw[0] - pieRaw[1]);
-    return [pieVis[0] ? pieRaw[0] : 0, pieVis[1] ? pieRaw[1] : 0, rest];
+    const v = [pieVis[0] ? pieRaw[0] : 0, pieVis[1] ? pieRaw[1] : 0];
+    return [v[pieOrder[0]], v[pieOrder[1]], rest];
   }
 
   function updatePie() {
-    pie.data.datasets[0].data = pieData();
+    const ds = pie.data.datasets[0], col = pieColors();
+    ds.data = pieData();
+    ds.backgroundColor = [col[pieOrder[0]], col[pieOrder[1]], 'rgba(128,128,128,0.15)'];
+    pie.data.labels = [PIE_LABELS[pieOrder[0]], PIE_LABELS[pieOrder[1]], 'Rest of the day'];
     const mob = isMobile();                                         // mobil: smalare sidomarginal så att ringen får plats
     pie.options.layout.padding = mob ? { top: 6, bottom: 6, left: 72, right: 72 } : { top: 10, bottom: 10, left: 130, right: 130 };
     setWrapHeight(pie.canvas, 280);
@@ -356,6 +389,9 @@
     const t = timeInStates(valid, dayStart(nowMs), nowMs);
     pieExcursions = countExcursions(events, dayStart(nowMs), nowMs + 1);
     pieRaw = [t.outside, t.inside];
+    // Katten är ute just nu: Time inside kommer först i varvet och Time outside sist (den pågående biten växer sist). Annars tvärtom.
+    const lastValid = valid.length ? valid[valid.length - 1] : null;
+    pieOrder = lastValid && lastValid.state === 'OUTSIDE' ? [1, 0] : [0, 1];
     const data = pieData();
 
     if (pie) {
@@ -389,8 +425,7 @@
       },
     });
     updatePie();
-    const colors = pie.data.datasets[0].backgroundColor;
-    const items = pie.data.labels.slice(0, 2).map((label, i) => ({ label, color: colors[i] }));
+    const items = PIE_LABELS.map((label, i) => ({ label, color: pieColors()[i] }));
     items.push({ label: `Number of excursions today (1 circle = ${EXC_PER_LAP} excursions)`, color: CONFIG.colors.excursionsStrong });
     buildLegend(canvas, items, (i, on) => {
       if (i === items.length - 1) pieRingVisible = on;               // inre ringen och siffran i mitten
@@ -590,6 +625,26 @@
     w.style.gap = isMobile() ? '16px' : '40px';
   }
 
+  // Versionsnumret visas längst upp till höger på sidan, i samma svaga grå som texten "Updated ..." (opacity .6)
+  function renderVersionTag() {
+    if (!CONFIG.showVersion) return;
+    let el = document.getElementById('cat-version');
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'cat-version';
+      el.style.cssText = 'position:absolute;top:10px;right:16px;z-index:5;font-size:12px;opacity:.6;';
+      document.body.appendChild(el);
+    }
+    el.textContent = VERSION;
+    // Högerkanten på texten placeras 2/3 in på böjen i statusrutans övre högra hörn, sett från vänster: böjen börjar
+    // en hörnradie (r) innanför rutans högerkant, så punkten ligger r/3 innanför kanten.
+    const stats = document.getElementById(CONFIG.statsContainerId);
+    const card = stats && stats.firstElementChild;
+    const radius = card ? parseFloat(getComputedStyle(card).borderTopRightRadius) || 0 : 0;
+    const right = stats ? document.documentElement.clientWidth - stats.getBoundingClientRect().right : 16;
+    el.style.right = Math.max(0, Math.round((right + radius / 3) * 10) / 10) + 'px';
+  }
+
   function buildHeader() {
     if (headerBuilt || document.getElementById('cat-head')) return;
     const stats = document.getElementById(CONFIG.statsContainerId);
@@ -678,8 +733,9 @@
     return { labels, daily, avg, trend, perWeek: b * 7, days: n };
   }
 
-  // Y-axelns max: närmaste multipel av 4 över högsta värdet (minst 8), så att rutnätet får 4 jämna steg
-  const trendMax = ds => Math.min(24, Math.max(8, Math.ceil((Math.max(...ds.flatMap(d => [...d.avg.filter(v => v !== null), ...d.trend])) + 0.5) / 4) * 4));
+  // Y-axelns steg: 2 timmar. Max: närmaste jämna tal över högsta värdet (minst 8, högst 24)
+  const TREND_STEP = 2;
+  const trendMax = ds => Math.min(24, Math.max(8, Math.ceil((Math.max(...ds.flatMap(d => [...d.avg.filter(v => v !== null), ...d.trend])) + 0.5) / TREND_STEP) * TREND_STEP));
 
   function ensureTrendBox() {
     let canvas = document.getElementById(CONFIG.trendCanvasId);
@@ -726,7 +782,7 @@
       trendChart.data.labels = ds[0].labels;
       ds.forEach((d, i) => { trendChart.data.datasets[2 * i].data = d.avg; trendChart.data.datasets[2 * i + 1].data = d.trend; });
       trendChart.options.scales.y.max = ym;
-      trendChart.options.scales.y.ticks.stepSize = ym / 4;
+      trendChart.options.scales.y.ticks.stepSize = TREND_STEP;
       trendChart.update();
       return;
     }
@@ -747,9 +803,9 @@
         layout: { padding: { top: 8, right: 8 } },
         plugins: { legend: { display: false } },
         scales: {
-          x: { grid: { display: false }, ticks: { ...tick, maxRotation: 0, autoSkip: true, maxTicksLimit: isMobile() ? 5 : 10 } },
+          x: { grid: { display: true, color: CONFIG.gridColor }, ticks: { ...tick, maxRotation: 0, autoSkip: true, maxTicksLimit: isMobile() ? 5 : 10 } },   // svaga hjälplinjer i y-led vid datumen
           y: {
-            min: 0, max: ym, ticks: { ...tick, stepSize: ym / 4 }, grid: { color: CONFIG.gridColor },
+            min: 0, max: ym, ticks: { ...tick, stepSize: TREND_STEP }, grid: { color: CONFIG.gridColor },
             title: { display: true, text: 'hours', color: CONFIG.inkSecondary, font: { size: 11 } },
           },
         },
@@ -896,11 +952,14 @@
     renderChart(events, nowMs);
     renderTrend(events, nowMs);
     fitHeader();
+    renderVersionTag();
     renderWeather();
   }
 
+  const VERSION = 'v1.14';
+  // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: '2026-12-11 trend ute+inne samma graf' };
+  window.CatStats = { refresh, version: `${VERSION} · 2026-12-15 favicon och apple-touch-icon` };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();

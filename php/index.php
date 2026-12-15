@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cat ObServer</title>
+<link rel="icon" type="image/png" href="favicon.png?v=<?php echo @filemtime(__DIR__ . '/favicon.png'); ?>">
+<link rel="apple-touch-icon" href="apple-touch-icon.png?v=<?php echo @filemtime(__DIR__ . '/apple-touch-icon.png'); ?>">
 <style>
     body {
         font-family: helvetica, arial, sans-serif;
