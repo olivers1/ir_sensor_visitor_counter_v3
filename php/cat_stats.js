@@ -3,7 +3,8 @@
 
   // ---------- Inställningar ----------
   const CONFIG = {
-    tableBodySelector: '#table-body',   // <tbody> med kolumnerna: Timestamp (ms), Date & Time, Movement Direction
+    tableBodySelector: '#table-body',   // <tbody> med kolumnerna: Date & Time, Movement Direction, Timestamp (ms)
+    columns: { ts: 2, dir: 1 },         // kolumnindex (0 = första): Timestamp (ms) i kolumn 3, Moving Direction i kolumn 2
     statsContainerId: 'cat-stats',      // <div> där statistiken skrivs ut
     chartCanvasId: 'cat-chart',         // <canvas> för diagrammet (lägg i en div med fast höjd, position: relative)
     pieCanvasId: 'cat-pie-chart',       // <canvas> för cirkeldiagrammet (idag), också i en div med fast höjd
@@ -76,8 +77,9 @@
       .map(tr => {
         const td = tr.querySelectorAll('td');
         if (td.length < 3) return null;
-        const dir = td[2].textContent.trim().toUpperCase();
-        return { ts: Number(td[0].textContent.trim()), dir, state: stateOf(dir) };
+        const dirTd = td[CONFIG.columns.dir];
+        const dir = (dirTd.dataset.dir || dirTd.textContent).trim().toUpperCase();   // data-dir = rårdata (ENTRY/EXIT), texten visas som IN/OUT
+        return { ts: Number(td[CONFIG.columns.ts].textContent.trim()), dir, state: stateOf(dir) };
       })
       .filter(e => e && Number.isFinite(e.ts))
       .sort((a, b) => a.ts - b.ts);
@@ -189,7 +191,7 @@
 
     // Förklaring av symbolerna i kolumnen "This week" (visas när det finns en snittvecka att jämföra med)
     const weekLegend = pace
-      ? `<div style="font-size:${mob ? 10.5 : 12}px;opacity:.6;margin-top:8px;line-height:1.5;">` +
+      ? `<div style="font-size:${mob ? 10.5 : 12}px;opacity:.6;margin-top:8px;line-height:1.5;padding-left:${mob ? 3 : 8}px;">` +
         `<div><span style="white-space:nowrap;">▲ above average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">▼ below average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">≈ about average (within ±10&nbsp;%)</span></div>` +
         `<div>Compared with an average week at the same point of the week.</div></div>`
       : '';
@@ -837,6 +839,7 @@
       '.cw-w{font-size:11px;color:var(--ww-muted);display:flex;align-items:center;gap:2px;white-space:nowrap}' +
       '.cw-ar{font-size:14px;color:var(--ww-accent);display:inline-block}' +
       '.cw-lb{font-size:11px;font-weight:400;color:var(--ww-muted);margin-right:5px}' +
+      '.cw-sun{font-size:11px;color:var(--ww-muted);display:flex;flex-direction:column;align-items:center;gap:1px;margin-top:3px;white-space:nowrap}.cw-sun i{font-size:13px;margin-right:3px;vertical-align:-2px}' +
       '.cw-cap{font-size:11px;color:var(--ww-muted);margin-top:6px}' +
       '.cw-mob{position:absolute;display:flex;align-items:center;gap:4px;box-sizing:border-box;padding:0 2px;border-top:1px solid rgba(0,0,0,.06)}' +
       '.cw-mob .ww-ic{font-size:22px;width:26px;height:26px;flex:none}.cw-mob .cw-tx{font-size:12px}' +
@@ -844,9 +847,36 @@
     document.head.appendChild(st);
   }
 
-  function wxCell(r, mob) {
+  // Soluppgång/solnedgång (NOAA-förenklad algoritm) för Göteborg, visas i fast UTC+1 som resten av sidan.
+  const SUN = { lat: 57.7089, lon: 11.9746 };
+  function sunTimes(dateStr) {
+    const [Y, M, D] = dateStr.split('-').map(Number);
+    const rad = Math.PI / 180;
+    const n = Math.round((Date.UTC(Y, M - 1, D, 12) - Date.UTC(2000, 0, 1, 12)) / 864e5);
+    const Jstar = n - SUN.lon / 360;
+    const Mn = (357.5291 + 0.98560028 * Jstar) % 360;
+    const C = 1.9148 * Math.sin(Mn * rad) + 0.02 * Math.sin(2 * Mn * rad) + 0.0003 * Math.sin(3 * Mn * rad);
+    const lam = (Mn + C + 180 + 102.9372) % 360;
+    const Jt = Jstar + 0.0053 * Math.sin(Mn * rad) - 0.0069 * Math.sin(2 * lam * rad);
+    const dec = Math.asin(Math.sin(lam * rad) * Math.sin(23.4397 * rad));
+    const cosH = (Math.sin(-0.833 * rad) - Math.sin(SUN.lat * rad) * Math.sin(dec)) / (Math.cos(SUN.lat * rad) * Math.cos(dec));
+    if (cosH > 1 || cosH < -1) return null;
+    const H = Math.acos(cosH) / rad;
+    const hhmm = j => {
+      const m = ((Math.round((j - n) * 1440 + 720 + 60) % 1440) + 1440) % 1440;   // UTC+1
+      return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+    };
+    return { rise: hhmm(Jt - H / 360), set: hhmm(Jt + H / 360) };
+  }
+  function sunHtml(d) {
+    const t = d && sunTimes(d);
+    if (!t) return '';
+    return `<div class="cw-sun"><span><i class="ti ti-sunrise" aria-hidden="true"></i>${t.rise}</span><span><i class="ti ti-sunset" aria-hidden="true"></i>${t.set}</span></div>`;
+  }
+
+  function wxCell(r, mob, d) {
     const WW = window.WeatherWidget, f = WW.fmt;
-    if (!r) return mob ? '' : '<div class="cw-t">–</div>';
+    if (!r) return mob ? '' : '<div class="cw-t">–</div>' + sunHtml(d);
     const wet = r.prec > 0 ? ' wet' : '';
     const arrow = `<span class="cw-ar" style="transform:rotate(${Math.round((r.dir + 180) % 360)}deg)"><i class="ti ti-arrow-up" aria-hidden="true"></i></span>`;
     if (mob) {
@@ -856,7 +886,7 @@
     }
     return `<div class="ww-ic" title="${r.text}">${WW.icons[r.icon]}</div><div class="cw-t">${r.text}</div>` +
       `<div class="cw-tx"><span class="cw-lb">max</span>${f(r.tmax)}°</div><div class="cw-tn"><span class="cw-lb">min</span>${f(r.tmin)}°</div>` +
-      `<div class="cw-w">${arrow}${f(r.wind)} m/s</div><span class="ww-p${wet}">${f(r.prec)} mm</span>`;
+      `<div class="cw-w">${arrow}${f(r.wind)} m/s</div><span class="ww-p${wet}">${f(r.prec)} mm</span>${sunHtml(d)}`;
   }
 
   // Placerar vädret under/bredvid stapeldiagrammet utifrån diagrammets egen rityta (chartArea). Körs efter varje layout.
@@ -885,7 +915,7 @@
       weekDates.forEach(d => {
         const cell = document.createElement('div');
         cell.className = 'cw-cell';
-        cell.innerHTML = wxCell(byDate[d], false);
+        cell.innerHTML = wxCell(byDate[d], false, d);
         cells.appendChild(cell);
       });
       strip.append(gut, cells);
@@ -899,13 +929,23 @@
         const cell = document.createElement('div');
         cell.className = 'cw-mob';
         cell.style.cssText = `left:${c.width - WX_COL}px;top:${ca.top + i * rowH}px;width:${WX_COL}px;height:${rowH}px;`;
-        cell.innerHTML = wxCell(byDate[d], true);
+        cell.innerHTML = wxCell(byDate[d], true, d);
         ov.appendChild(cell);
       });
       wrap.appendChild(ov);
     }
     const cap = mk('div', 'ww cw-cap');
-    cap.textContent = 'Weather: SMHI observations, station Gothenburg (today so far).';
+    cap.textContent = 'Weather: SMHI observations, station Gothenburg (today so far). Sunrise/sunset calculated for Gothenburg.';
+    if (mob) {   // mobil: för trångt i cellerna, så dagens sol visas som en rad under diagrammet
+      const t = sunTimes(new Date(Date.now() + 3600000).toISOString().slice(0, 10));
+      if (t) {
+        const sun = mk('div', 'ww cw-sun');
+        sun.style.cssText = 'flex-direction:row;justify-content:center;gap:14px;margin-top:6px';
+        sun.innerHTML = `<span><i class="ti ti-sunrise" aria-hidden="true"></i>Sunrise ${t.rise}</span><span><i class="ti ti-sunset" aria-hidden="true"></i>Sunset ${t.set}</span>`;
+        last.parentElement.insertBefore(sun, last.nextSibling);
+        last = sun;
+      }
+    }
     last.parentElement.insertBefore(cap, last.nextSibling);
   }
   const wxPlugin = { id: 'wxLayout', afterLayout: c => layoutWeather(c) };
@@ -956,10 +996,10 @@
     renderWeather();
   }
 
-  const VERSION = 'v1.14';
+  const VERSION = 'v2.5';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: `${VERSION} · 2026-12-15 favicon och apple-touch-icon` };
+  window.CatStats = { refresh, version: `${VERSION} · 2026-12-17 förklaringstext i linje med tabellen` };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();

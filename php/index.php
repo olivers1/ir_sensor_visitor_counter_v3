@@ -4,7 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Cat ObServer</title>
-<link rel="icon" type="image/png" href="favicon.png?v=<?php echo @filemtime(__DIR__ . '/favicon.png'); ?>">
+<link rel="icon" type="image/x-icon" href="favicon.ico?v=<?php echo @filemtime(__DIR__ . '/favicon.ico'); ?>">
+<link rel="shortcut icon" href="favicon.ico?v=<?php echo @filemtime(__DIR__ . '/favicon.ico'); ?>">
+<link rel="icon" type="image/png" sizes="64x64" href="favicon.png?v=<?php echo @filemtime(__DIR__ . '/favicon.png'); ?>">
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=<?php echo @filemtime(__DIR__ . '/apple-touch-icon.png'); ?>">
 <style>
     body {
@@ -124,9 +126,9 @@
         <table class="observations">
             <thead>
                 <tr>
-                    <th>Timestamp (ms)</th>
                     <th>Date & Time</th>
-                    <th>Movement Direction</th>
+                    <th>Moving Direction</th>
+                    <th>Timestamp (ms)</th>
                 </tr>
             </thead>
             <tbody id="table-body">
@@ -155,9 +157,15 @@ async function loadData() {
 
         observations.forEach(row => {
             const tr = document.createElement('tr');
-            [row.timestamp, formatTimestamp(row.timestamp), row.movement_direction].forEach(value => {
+            const dirLabels = { ENTRY: 'IN ←', EXIT: 'OUT →' };
+            [formatTimestamp(row.timestamp), row.movement_direction, row.timestamp].forEach((value, i) => {
                 const td = document.createElement('td');
-                td.textContent = value;
+                if (i === 1) {                       // visa IN/OUT, men behåll rådata i data-dir för statistiken
+                    td.dataset.dir = value;
+                    td.textContent = dirLabels[String(value).toUpperCase()] || value;
+                } else {
+                    td.textContent = value;
+                }
                 tr.appendChild(td);
             });
             tbody.appendChild(tr);
