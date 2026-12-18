@@ -91,6 +91,30 @@
         text-align: center;
         font-size: 14px;
     }
+
+    /* Edit / delete buttons in the last column */
+    td.row-actions { white-space: nowrap; }
+    .ab { font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 6px; border: 1px solid #c9c9c9; background: #fff; color: #333; cursor: pointer; margin: 0 2px; }
+    .ab:hover { background: #f0f0f0; }
+    .ab.del { color: #b42318; border-color: #e4b4af; }
+    .ab.ok { background: #2f7d4f; color: #fff; border-color: #2f7d4f; }
+    .ab .ic { display: none; }
+    tr.dup td { background: #fff6d6; }
+    .dupnote { display: block; font-size: 11px; color: #8a6d00; }
+    td select { font: inherit; font-size: 13px; padding: 2px 4px; }
+    #edit-msg { font-size: 13px; color: #b42318; margin: 6px 0; min-height: 1em; }
+    #edit-msg.ok { color: #2f7d4f; font-weight: 600; }
+    #edit-msg.busy { color: #666; }
+
+    /* Mobile (placed after the button rules so it wins) */
+    @media (max-width: 640px) {
+        /* Mobile: the timestamp column is hidden (same time as Date & Time) and buttons become icons */
+        table.observations th:nth-child(3),
+        table.observations td:nth-child(3) { display: none; }
+        .ab { width: 32px; height: 30px; padding: 0; font-size: 15px; margin: 0 1px; }
+        .ab .tx { display: none; }
+        .ab .ic { display: inline; }
+    }
 </style>
 </head>
 
@@ -123,12 +147,14 @@
             Time now: <span id="current-time"></span>
         </div>
 
+        <div id="edit-msg" role="status"></div>
         <table class="observations">
             <thead>
                 <tr>
                     <th>Date & Time</th>
                     <th>Moving Direction</th>
                     <th>Timestamp (ms)</th>
+                    <th>Actions</th>
                 </tr>
             </thead>
             <tbody id="table-body">
@@ -145,7 +171,10 @@
 <script src="cat_stats.js?v=<?php echo filemtime(__DIR__ . '/cat_stats.js'); ?>"></script>
 
 <script>
+let editing = false;   // true while a row is being edited: pauses the 10 s refresh so the edit isn't wiped
+
 async function loadData() {
+    if (editing) return;
     try {
         const response = await fetch('fetch_observations.php', { cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -155,19 +184,28 @@ async function loadData() {
         const tbody = document.getElementById('table-body');
         tbody.innerHTML = '';
 
+        const dups = findRepeats(observations);   // timestamps of rows that repeat the previous valid direction
+
         observations.forEach(row => {
             const tr = document.createElement('tr');
-            const dirLabels = { ENTRY: 'IN ←', EXIT: 'OUT →' };
-            [formatTimestamp(row.timestamp), row.movement_direction, row.timestamp].forEach((value, i) => {
-                const td = document.createElement('td');
-                if (i === 1) {                       // visa IN/OUT, men behåll rådata i data-dir för statistiken
-                    td.dataset.dir = value;
-                    td.textContent = dirLabels[String(value).toUpperCase()] || value;
-                } else {
-                    td.textContent = value;
-                }
-                tr.appendChild(td);
-            });
+            const ts = String(row.timestamp);
+            const dirTd = document.createElement('td');
+            dirTd.dataset.dir = row.movement_direction;     // raw value (ENTRY/EXIT/INVALID) – read by cat_stats.js
+            dirTd.textContent = dirLabel(row.movement_direction);
+            if (dups.has(ts)) {
+                tr.classList.add('dup');
+                const note = document.createElement('span');
+                note.className = 'dupnote';
+                note.textContent = '⚠ repeats previous ' + dirLabel(row.movement_direction).split(' ')[0];
+                dirTd.appendChild(note);
+            }
+            const actTd = document.createElement('td');
+            actTd.className = 'row-actions';
+            showButtons(actTd, tr, row);
+
+            const dtTd = document.createElement('td'); dtTd.textContent = formatTimestamp(row.timestamp);
+            const tsTd = document.createElement('td'); tsTd.textContent = row.timestamp;
+            tr.append(dtTd, dirTd, tsTd, actTd);
             tbody.appendChild(tr);
         });
 
@@ -177,6 +215,119 @@ async function loadData() {
         if (window.CatStats) window.CatStats.refresh();
     } catch (err) {
         console.error('Failed to load data', err);
+    }
+}
+
+const DIR_LABELS = { ENTRY: 'IN ←', EXIT: 'OUT →' };
+const dirLabel = d => DIR_LABELS[String(d).toUpperCase()] || d;
+
+// Rows that repeat the previous valid direction (e.g. two OUT in a row) – INVALID rows are ignored, like in the statistics
+function findRepeats(observations) {
+    const out = new Set();
+    let last = null;
+    [...observations].sort((a, b) => Number(a.timestamp) - Number(b.timestamp)).forEach(r => {
+        const d = String(r.movement_direction).toUpperCase();
+        if (d !== 'ENTRY' && d !== 'EXIT') return;
+        if (d === last) out.add(String(r.timestamp));
+        last = d;
+    });
+    return out;
+}
+
+let msgTimer = null;
+function setMsg(text, kind) {            // kind: 'ok' (green), 'busy' (grey) or nothing (red = error)
+    const el = document.getElementById('edit-msg');
+    el.textContent = text || '';
+    el.className = kind || '';
+    clearTimeout(msgTimer);
+    if (kind === 'ok') msgTimer = setTimeout(() => setMsg(''), 10000);
+}
+
+function mkBtn(cls, text, icon, title, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ab ' + cls;
+    b.title = title;
+    b.innerHTML = '<span class="tx">' + text + '</span><span class="ic">' + icon + '</span>';
+    b.addEventListener('click', onClick);
+    return b;
+}
+
+function showButtons(actTd, tr, row) {
+    actTd.replaceChildren(
+        mkBtn('', 'Edit', '✎', 'Edit direction', () => startEdit(actTd, tr, row)),
+        mkBtn('del', 'Delete', '🗑', 'Delete row', () => deleteRow(row))
+    );
+}
+
+function startEdit(actTd, tr, row) {
+    editing = true;
+    setMsg('');
+    const dirTd = tr.children[1];
+    const sel = document.createElement('select');
+    [['ENTRY', 'IN ←'], ['EXIT', 'OUT →'], ['INVALID', 'INVALID']].forEach(([v, l]) => {
+        const o = document.createElement('option');
+        o.value = v; o.textContent = l;
+        if (v === String(row.movement_direction).toUpperCase()) o.selected = true;
+        sel.appendChild(o);
+    });
+    dirTd.replaceChildren(sel);
+    actTd.replaceChildren(
+        mkBtn('ok', 'Save', '✓', 'Save', async () => {
+            const was = dirLabel(row.movement_direction), now = dirLabel(sel.value);
+            const okText = '✓ Row updated: ' + formatTimestamp(row.timestamp) + '  ' + was + ' → ' + now;
+            if (await sendEdit({ action: 'update', timestamp: String(row.timestamp), direction: sel.value }, okText)) {
+                editing = false; loadData();
+            }
+        }),
+        mkBtn('', 'Cancel', '✕', 'Cancel', () => { editing = false; loadData(); })
+    );
+    sel.focus();
+}
+
+async function deleteRow(row) {
+    const when = formatTimestamp(row.timestamp) + ' ' + dirLabel(row.movement_direction);
+    if (!confirm('Delete this observation?\n' + when)) return;
+    const okText = '✓ Row deleted: ' + when;
+    if (await sendEdit({ action: 'delete', timestamp: String(row.timestamp) }, okText)) loadData();
+}
+
+// Sends the change to edit_observation.php. The password is asked for once per browser session (sessionStorage).
+async function sendEdit(payload, okText, retried) {
+    let pw = null;
+    try { pw = sessionStorage.getItem('editPw'); } catch (e) {}
+    if (!pw) {
+        pw = prompt('Password for editing observations:');
+        if (pw === null || pw === '') return false;
+    }
+    setMsg('Saving…', 'busy');
+    try {
+        const res = await fetch('edit_observation.php', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-Edit-Password': pw },
+            body: JSON.stringify(payload)
+        });
+        if (res.status === 401) {
+            try { sessionStorage.removeItem('editPw'); } catch (e) {}
+            if (!retried) { setMsg('Wrong password – try again.'); return sendEdit(payload, okText, true); }
+            setMsg('Wrong password.');
+            return false;
+        }
+        const text = await res.text();
+        let data = {};
+        try { data = JSON.parse(text); } catch (e) {}
+        if (!res.ok || !data.ok) {
+            console.error('edit_observation.php answered', res.status, text.slice(0, 500));
+            setMsg('Could not save: ' + (data.error || ('HTTP ' + res.status + (text ? ' – ' + text.replace(/<[^>]*>/g, ' ').trim().slice(0, 120) : ''))));
+            return false;
+        }
+        try { sessionStorage.setItem('editPw', pw); } catch (e) {}
+        setMsg(okText || 'Saved ✓', 'ok');
+        return true;
+    } catch (err) {
+        console.error('edit_observation.php request failed', err);
+        setMsg('Could not reach the server.');
+        return false;
     }
 }
 

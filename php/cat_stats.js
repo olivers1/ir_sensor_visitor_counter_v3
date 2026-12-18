@@ -190,10 +190,12 @@
       `</table></div>`;
 
     // Förklaring av symbolerna i kolumnen "This week" (visas när det finns en snittvecka att jämföra med)
+    // Trianglarna i förklaringen ritas med CSS (inte som teckensnittsglyf) så att deras vänsterkant är exakt och oberoende av teckensnitt
+    const tri = up => `<span style="display:inline-block;width:.78em;height:.68em;background:currentColor;margin-right:.35em;vertical-align:-.02em;clip-path:polygon(${up ? '50% 0,100% 100%,0 100%' : '0 0,100% 0,50% 100%'});"></span>`;
     const weekLegend = pace
       ? `<div style="font-size:${mob ? 10.5 : 12}px;opacity:.6;margin-top:8px;line-height:1.5;padding-left:${mob ? 3 : 8}px;">` +
-        `<div><span style="white-space:nowrap;">▲ above average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">▼ below average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">≈ about average (within ±10&nbsp;%)</span></div>` +
-        `<div>Compared with an average week at the same point of the week.</div></div>`
+        `<div><span style="white-space:nowrap;">${tri(true)}above average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">${tri(false)}below average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">≈ about average (within ±10&nbsp;%)</span></div>` +
+        `<div style="margin-left:-0.06em;">Compared with an average week at the same point of the week.</div></div>`
       : '';
 
     const footer = `<div style="font-size:12px;opacity:.6;margin-top:10px;">Updated ${fmtClock(nowMs)}, ${fmtDate(nowMs)}</div>`;
@@ -996,10 +998,10 @@
     renderWeather();
   }
 
-  const VERSION = 'v2.5';
+  const VERSION = 'v3.2';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: `${VERSION} · 2026-12-17 förklaringstext i linje med tabellen` };
+  window.CatStats = { refresh, version: `${VERSION} · 2026-12-17 bekräftelse vid ändrad/borttagen rad` };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
