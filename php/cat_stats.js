@@ -9,7 +9,7 @@
     chartCanvasId: 'cat-chart',         // <canvas> för diagrammet (lägg i en div med fast höjd, position: relative)
     pieCanvasId: 'cat-pie-chart',       // <canvas> för cirkeldiagrammet (idag), också i en div med fast höjd
     utcOffsetHours: 1,                  // UTC+1
-    longOutsideHours: 12,               // statuskortet blir amber när katten varit ute längre än så här
+    longOutsideHours: 12,               // statuskortet får en amber etikett när katten varit ute längre än så här
     birthDate: [2020, 1, 25],           // Max födelsedag: år, månad, dag
     catImageUrl: 'max_the_cat.jpeg',         // bild på katten (hämtas bara om sidan saknar eget header-element)
     ageElementId: 'cat-age',            // <div> där åldern skrivs ut (valfritt)
@@ -153,9 +153,14 @@
     const fmtAgo = ms => { const m = Math.floor(ms / 60000); return `${Math.floor(m / 60)} h ${pad(m % 60)} min`; };
 
     const mob = isMobile();
-    const statusCard = `<div style="width:100%;box-sizing:border-box;background:${longOut ? CONFIG.colors.warning : stateColor[state]};color:#fff;border-radius:12px;padding:${mob ? '14px' : '16px 18px'};margin-bottom:12px;">` +
+    // Rutans bakgrund följer alltid aktuellt läge (inne/ute). "Ute länge" visas som en amberfärgad etikett i rutan,
+    // eftersom amber som bakgrund var nästan omöjlig att skilja från inne-färgen.
+    const longBadge = longOut
+      ? ` <span style="display:inline-block;vertical-align:middle;margin-left:8px;background:${CONFIG.colors.warning};color:#fff;font-size:${mob ? 13 : 14}px;font-weight:700;letter-spacing:.02em;padding:3px 10px;border-radius:999px;">out ${CONFIG.longOutsideHours}+ h</span>`
+      : '';
+    const statusCard = `<div style="width:100%;box-sizing:border-box;background:${stateColor[state]};color:#fff;border-radius:12px;padding:${mob ? '14px' : '16px 18px'};margin-bottom:12px;">` +
       `<div style="font-size:12px;opacity:.85;letter-spacing:.06em;">CURRENT STATUS</div>` +
-      `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longOut ? ` · out ${CONFIG.longOutsideHours}+ h` : ''}</div>` +
+      `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longBadge}</div>` +
       `<div style="font-size:13px;opacity:.92;">${lastValid ? `Last passage ${fmtClock(lastValid.ts)}, ${fmtDate(lastValid.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
 
     const tile = (label, value, color) =>
@@ -998,10 +1003,10 @@
     renderWeather();
   }
 
-  const VERSION = 'v3.2';
+  const VERSION = 'v3.3';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: `${VERSION} · 2026-12-17 bekräftelse vid ändrad/borttagen rad` };
+  window.CatStats = { refresh, version: `${VERSION} · 2026-12-18 statusrutans färg följer alltid inne/ute` };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
