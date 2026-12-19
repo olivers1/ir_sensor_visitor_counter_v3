@@ -1,4 +1,5 @@
 import os
+import math
 import time
 import busio
 import digitalio
@@ -13,6 +14,29 @@ from logging.handlers import RotatingFileHandler
 import mariadb
 import sys
 from secrets import db_user, db_password, db_name
+
+
+# ---------------------------------------------------------------------------
+# Version (major.minor). Major = bigger changes that affect how passages are detected, minor = small adjustments.
+# Claude keeps this number up to date at every change and adds a line to the history below.
+# ---------------------------------------------------------------------------
+VERSION = "v2.0"
+# History:
+#   v1.0  original code (12 Hz, 4 samples in a row, fixed buffer sizes)
+#   v2.0  2026-12-19  sampling 50 Hz with fixed period, debounce in milliseconds (60 ms), buffer sizes in seconds,
+#                     AnalogIn created once, per-sample debug logging only while a sensor is trigged, sampling stats in info.log,
+#                     version number added
+
+
+# ---------------------------------------------------------------------------
+# Sampling settings (all timing is specified in time, not in number of samples)
+# ---------------------------------------------------------------------------
+SAMPLE_HZ = 50              # sensor read frequency. Raise to 100 if the stats line in info.log shows the Pi keeps up
+DEBOUNCE_MS = 60            # a sensor must show the same state this long to count as trigged / not trigged
+BUFFER_SECONDS = 300        # idle sample buffer is cleared after this many seconds without any trig
+GROW_SECONDS = 20           # the sample buffer grows with this many seconds of samples at a time
+LOG_ALL_SAMPLES = False     # True = write every sample to debug.log. False = only while a sensor is trigged or logging is active
+STATS_INTERVAL_S = 60       # how often the measured sampling rate is written to info.log
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -81,11 +105,11 @@ class IrSensor:
     def __init__(self, mcp_channel :int, sensor_trig_threshold: int):
         self.mcp_channel = mcp_channel
         self.sensor_trig_threshold = sensor_trig_threshold
+        self.analog_in = AnalogIn(mcp, mcp_channel)     # created once, not at every read
         
     def get_sensor_data(self):
         # read sensor value and timestamp
-        sensor_read = AnalogIn(mcp, self.mcp_channel)
-        value = sensor_read.value
+        value = self.analog_in.value
         timestamp = round(time.time()*1000)
         
         # evaluate readout value to determine if sensor was trigged (blocked)
@@ -98,8 +122,9 @@ class IrSensor:
     
 
 class SensorHandler:
-    def __init__(self, number_of_sensors: int, num_sample_columns: int, num_consecutive_trigs):
+    def __init__(self, number_of_sensors: int, num_sample_columns: int, num_consecutive_trigs, grow_columns: int = 200):
         self.number_of_sensors = number_of_sensors
+        self.grow_columns = grow_columns
         self.num_sample_columns = num_sample_columns
         self.num_consecutive_trigs = num_consecutive_trigs
         self.index_counter = 0
@@ -119,7 +144,7 @@ class SensorHandler:
         if(sensor_id == self.number_of_sensors - 1):
             #print(np.shape(self.sensor_log_sample_array)[1])
             if(np.shape(self.sensor_log_sample_array)[1] <= self.index_counter + 1):    # check if all array columns are occupied
-                new_columns = self.create_log_sample_array(self.number_of_sensors, 200)     # create 200 extra columns
+                new_columns = self.create_log_sample_array(self.number_of_sensors, self.grow_columns)     # create extra columns
                 self.sensor_log_sample_array = np.append(self.sensor_log_sample_array, new_columns, 1)
         
         # store log sample
@@ -207,13 +232,16 @@ class TrigEvaluationManager:
         self.sensor_trig_threshold = 1000   # sensor digital value (0 - 65535) to represent IR-sensor detection, a value below threshold means sensor is trigged/blocked
         self.number_of_sensors = 2
         self.sensors = []   # list containing all sensors
-        self.initial_num_sample_columns = 1000  # specifies number of columns for the initial log array
-        self.readout_frequency = 12  # Hz (12 Hz in run mode) 
-        self.max_index_counter = 10000  # maximum number of colums (length) om sample array
+        self.readout_frequency = SAMPLE_HZ  # Hz, see SAMPLE_HZ at the top of the file
+        self.initial_num_sample_columns = GROW_SECONDS * self.readout_frequency  # specifies number of columns for the initial log array
+        self.max_index_counter = BUFFER_SECONDS * self.readout_frequency  # maximum number of colums (length) om sample array
         self.current_index_counter = 0  # current index of sensor_log_sample_array
         self.next_index_counter = 0     # next index of sensor_log_sample_array 
-        self.num_consecutive_trigs = 4     # columns (5 columns in run mode) number of sensor trigs in a consecutive order to count it as a trig
-        self.sensor_handler = SensorHandler(self.number_of_sensors, self.initial_num_sample_columns, self.num_consecutive_trigs)
+        # number of samples in a row that must agree to count as a trig, calculated from DEBOUNCE_MS (at least 2)
+        self.num_consecutive_trigs = max(2, math.ceil(DEBOUNCE_MS / 1000 * self.readout_frequency))
+        self.sensor_handler = SensorHandler(self.number_of_sensors, self.initial_num_sample_columns, self.num_consecutive_trigs,
+                                            grow_columns=GROW_SECONDS * self.readout_frequency)
+        self.skip_lateness_check = False    # set when something slow (database write) has stopped the sampling on purpose
         self.verified_sensor_trig_state = [SensorTrigState.UNKNOWN, SensorTrigState.UNKNOWN]
         self.prev_verified_sensor_trig_state = [SensorTrigState.UNKNOWN, SensorTrigState.UNKNOWN]
         self.current_state = AppLoggingState.INIT  # keeps track of current app logging state
@@ -240,25 +268,68 @@ class TrigEvaluationManager:
     def run(self):
         for sensor_id in range(self.number_of_sensors):
             self.sensors.append(IrSensor(sensor_id, self.sensor_trig_threshold))
-    
-        while(True):    
+
+        logging.info("sampling at %d Hz, debounce %d ms = %d samples in a row", self.readout_frequency, DEBOUNCE_MS, self.num_consecutive_trigs)
+
+        period = 1.0 / self.readout_frequency
+        next_tick = time.monotonic()
+        stats_start = next_tick
+        stats_samples = 0
+        stats_late = 0
+        stats_max_late = 0.0
+
+        while(True):
             for sensor_id, sensor in enumerate(self.sensors):
                 self.next_index_counter = self.sensor_handler.register_log_sample(sensor_id, *sensor.get_sensor_data())    # '*' unpacks the tuple returned from the function call
             
-                self.current_index_counter = self.next_index_counter - 1
+            self.current_index_counter = self.next_index_counter - 1
+            stats_samples += 1
 
-            for sensor_id, sensor in enumerate(self.sensors):
-                logging.debug("sensor_id, list_index: (%d, %d)", sensor_id, self.current_index_counter)
-                logging.debug("%s | %d | %d", self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).trig_state.name, self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).timestamp, self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).value)
-                    
-            time.sleep(1/self.readout_frequency) # setting periodic time for the sensor read
+            if self._should_log_samples():
+                for sensor_id, sensor in enumerate(self.sensors):
+                    sample = self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter)
+                    logging.debug("sensor_id, list_index: (%d, %d)", sensor_id, self.current_index_counter)
+                    logging.debug("%s | %d | %d", sample.trig_state.name, sample.timestamp, sample.value)
             
             # start adding samples to the consecutive_trigs array and analyse it when number of samples exceeds size of the consecutive_trigs array
             if(self.current_index_counter >= self.num_consecutive_trigs - 1):
                 self.verify_sensor_trig_states()
             
             self.update_logging_state()
-            logging.debug("current_state: %s", self.current_state.name)
+            if self._should_log_samples():
+                logging.debug("current_state: %s", self.current_state.name)
+
+            # fixed sampling period: the time spent above is subtracted from the wait, so the rate stays at SAMPLE_HZ
+            next_tick += period
+            delay = next_tick - time.monotonic()
+            if self.skip_lateness_check:
+                # a database write (or similar) has blocked on purpose: start a new schedule, do not try to catch up
+                self.skip_lateness_check = False
+                next_tick = time.monotonic()
+            elif delay > 0:
+                time.sleep(delay)
+            else:
+                stats_late += 1
+                stats_max_late = max(stats_max_late, -delay)
+                if delay < -period:     # more than one period behind: start a new schedule instead of sampling in a burst
+                    next_tick = time.monotonic()
+
+            now = time.monotonic()
+            if now - stats_start >= STATS_INTERVAL_S:
+                logging.info("sampling stats: %.1f Hz measured (target %d Hz), late loops: %d, max delay: %.1f ms",
+                             stats_samples / (now - stats_start), self.readout_frequency, stats_late, stats_max_late * 1000)
+                stats_start, stats_samples, stats_late, stats_max_late = now, 0, 0, 0.0
+
+    def _should_log_samples(self):
+        # write per-sample debug lines only when something happens (a sensor is trigged or a logging is active), to keep the loop fast
+        if LOG_ALL_SAMPLES:
+            return True
+        if self.current_state in (AppLoggingState.LOG_START, AppLoggingState.LOGGING, AppLoggingState.LOG_STOP):
+            return True
+        if self.current_index_counter < 0:
+            return False
+        return any(self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).trig_state == SensorTrigState.TRIG
+                   for sensor_id in range(self.number_of_sensors))
 
     def verify_sensor_trig_states(self):
         # add samples to consecutive_trigs_array
@@ -266,10 +337,11 @@ class TrigEvaluationManager:
             for list_index in range(self.num_consecutive_trigs):
                 self.sensor_handler.consecutive_trigs_array[sensor_id][list_index] = self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter - ((self.num_consecutive_trigs - 1) - list_index))
   
-        for list_index in range(self.num_consecutive_trigs):
-            for sensor_id in range(self.number_of_sensors):
-                logging.debug(f"sensor_id, list_index: ({sensor_id}, {list_index})")
-                logging.debug(f"{self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).trig_state.name} | {self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).timestamp} | {self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).value}") 
+        if LOG_ALL_SAMPLES:
+            for list_index in range(self.num_consecutive_trigs):
+                for sensor_id in range(self.number_of_sensors):
+                    logging.debug(f"sensor_id, list_index: ({sensor_id}, {list_index})")
+                    logging.debug(f"{self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).trig_state.name} | {self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).timestamp} | {self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).value}") 
                 
         # check if trig state is stable by verifying that all elements in a row only have the same trig state. Independtly of what trig state the other row have
         trig_states = np.array([[sample.trig_state.name for sample in row] for row in self.sensor_handler.consecutive_trigs_array])
@@ -283,7 +355,8 @@ class TrigEvaluationManager:
                 self.verified_sensor_trig_state.append(self.sensor_handler.consecutive_trigs_array[sensor_id][0].trig_state)
             elif is_stable == False:
                 self.verified_sensor_trig_state.append(SensorTrigState.UNKNOWN) 
-        logging.debug("verified_sensor_trig_state: %s", [sensor_id.name for sensor_id in self.verified_sensor_trig_state])
+        if LOG_ALL_SAMPLES:
+            logging.debug("verified_sensor_trig_state: %s", [sensor_id.name for sensor_id in self.verified_sensor_trig_state])
         new_state = self.verified_sensor_trig_state
 
         if new_state != self.prev_verified_sensor_trig_state:
@@ -552,6 +625,7 @@ class TrigEvaluationManager:
         return self.identified_movement_direction
     
     def _write_to_database(self):
+        self.skip_lateness_check = True     # the write below blocks the sampling loop for a while, which is expected
         # Connect to MariaDB Platform
         logging.info("DB: connecting…")
         try:
@@ -617,6 +691,7 @@ class TrigEvaluationManager:
 
 
 def main():
+    logging.info("cat_observer main.py %s starting", VERSION)
     app = TrigEvaluationManager()
     app.run()
 
