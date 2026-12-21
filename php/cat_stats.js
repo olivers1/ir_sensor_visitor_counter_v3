@@ -21,6 +21,9 @@
     weatherRefreshMs: 30 * 60 * 1000,   // hur ofta vädret hämtas om (SMHI uppdaterar timvis)
     refreshMs: 1000,                    // automatisk uppdatering (ms): varje sekund
     timelineEnabled: true,              // visa "Timeline – Last Seven Days" (inne/ute per dygn) under veckodiagrammet
+    sensorStatusUrl: 'fetch_sensor_status.php',   // IR-sensorernas läge (fritt/blockerat), skrivs av main.py
+    sensorIds: [0, 1],                  // sensorer som visas i rutan "IR sensors"
+    sensorStaleMs: 15000,               // äldre data än så här (main.py skriver minst var 5:e s) visas som "no signal"
     mobileMaxWidth: 640,                // fönsterbredd (px) som räknas som mobil: då används mobilanpassad layout
     colors: {
       excursions: 'rgba(184,184,184,0.5)',
@@ -32,6 +35,9 @@
       outside: '#3B82F6',
       noData: 'repeating-linear-gradient(135deg, rgba(128,128,128,0.35) 0 3px, rgba(128,128,128,0.12) 3px 6px)',  // tidslinjen: före första observationen
       future: 'rgba(128,128,128,0.10)',      // tidslinjen: resten av dagens dygn
+      sensorFree: '#2f7d4f',                 // IR-sensor fri: grön etikett "FREE"
+      sensorBlocked: '#b42318',              // IR-sensor blockerad: röd etikett "BLOCKED"
+      sensorOffline: '#6B6B6B',              // ingen aktuell data: grå etikett "NO SIGNAL" / "NO DATA"
     },
     inkSecondary: '#666666',
     inkPrimary: getComputedStyle(document.documentElement).color || '#1a1a1a',
@@ -124,6 +130,69 @@
 
   const fmtHMclock = ms => fmtClock(ms).slice(0, 5);               // hh:mm (UTC+1)
 
+  // ---------- IR-sensorernas läge (rutan "IR sensors") ----------
+  // Hämtas från CONFIG.sensorStatusUrl varje sekund. Varje sensor visas med en statusetikett: FREE (grön),
+  // BLOCKED (röd) eller NO SIGNAL (grå, när main.py inte har skrivit på CONFIG.sensorStaleMs). Ordet bär
+  // betydelsen, så etiketten går att läsa även utan färgseende.
+  let sensorStatus = null, sensorLoading = false;
+
+  function loadSensors() {
+    if (!CONFIG.sensorStatusUrl || sensorLoading) return;
+    sensorLoading = true;
+    fetch(CONFIG.sensorStatusUrl, { cache: 'no-store' })
+      .then(async r => {
+        const text = await r.text();
+        let d = null;
+        try { d = JSON.parse(text); } catch (e) {}
+        if (r.status === 404) throw new Error(`${CONFIG.sensorStatusUrl} not found (404)`);
+        if (!r.ok) throw new Error((d && d.error) || `HTTP ${r.status} from ${CONFIG.sensorStatusUrl}`);
+        if (!d) throw new Error(`${CONFIG.sensorStatusUrl} did not answer with JSON`);
+        return d;
+      })
+      .then(d => { sensorStatus = d; })
+      .catch(e => {
+        if (!sensorStatus || sensorStatus.error !== e.message) console.warn('IR sensors:', e.message);
+        sensorStatus = { error: e.message || 'request failed' };
+      })
+      .finally(() => {
+        sensorLoading = false;
+        const el = document.getElementById('cat-sensors');
+        if (el) el.outerHTML = sensorTile(isMobile());
+      });
+  }
+
+  function sensorTile(mob) {
+    const s = sensorStatus;
+    const rows = s && !s.error && Array.isArray(s.sensors) ? s.sensors : [];
+    const look = {
+      free:    { word: 'FREE',      bg: CONFIG.colors.sensorFree },
+      blocked: { word: 'BLOCKED',   bg: CONFIG.colors.sensorBlocked },
+      stale:   { word: 'NO SIGNAL', bg: CONFIG.colors.sensorOffline },
+      none:    { word: s ? 'NO DATA' : '…', bg: CONFIG.colors.sensorOffline },
+    };
+    const pill = (L, tip) =>
+      `<span title="${tip}" style="justify-self:start;font-size:${mob ? 11 : 12}px;font-weight:700;letter-spacing:.04em;line-height:1.3;` +
+      `padding:${mob ? '2px 8px' : '3px 9px'};border-radius:999px;color:#fff;background:${L.bg};white-space:nowrap;">${L.word}</span>`;
+    const cells = CONFIG.sensorIds.map(id => {
+      const r = rows.find(x => x.id === id);
+      const kind = !r ? 'none'
+        : (s.now_ms - r.updated_ms > CONFIG.sensorStaleMs) ? 'stale'
+        : r.state === 'TRIG' ? 'blocked' : r.state === 'NO_TRIG' ? 'free' : 'none';
+      const tip = `IR sensor ${id}` + (r ? ` · value ${r.value} · updated ${fmtClock(r.updated_ms)}, ${fmtDate(r.updated_ms)}` : '');
+      return `<span style="font-size:${mob ? 13 : 15}px;font-weight:700;white-space:nowrap;">Sensor ${id}</span>` + pill(look[kind], tip);
+    }).join('');
+    // Skrivbord: en sensor per rad. Mobil (egen rad i full bredd): sensorerna bredvid varandra.
+    const cols = mob ? CONFIG.sensorIds.map(() => 'auto auto').join(' ') : 'auto auto';
+    // Förklaring när det saknas data, så att felet syns direkt i rutan
+    const why = !s ? '' : s.error ? s.error
+      : !rows.length ? 'the table sensor_status is empty – is main.py v1.1 running?' : '';
+    const whyHtml = why ? `<div style="font-size:${mob ? 10.5 : 11}px;opacity:.7;margin-top:6px;line-height:1.35;overflow-wrap:anywhere;">${why.replace(/</g, '&lt;')}</div>` : '';
+    return `<div id="cat-sensors" style="flex:1 1 ${mob ? '100%' : '140px'};min-width:0;border-left:4px solid ${CONFIG.colors.excursionsSolid};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
+      `<div style="font-size:${mob ? 11 : 12}px;opacity:.7;">IR sensors</div>` +
+      `<div style="display:grid;grid-template-columns:${cols};justify-content:start;align-items:center;gap:${mob ? '4px 10px' : '6px 12px'};margin-top:${mob ? 5 : 6}px;">` +
+      cells + `</div>` + whyHtml + `</div>`;
+  }
+
   // ---------- Statistik ----------
   function renderStats(events, nowMs) {
     const el = document.getElementById(CONFIG.statsContainerId);
@@ -195,7 +264,7 @@
       tile('Time outside today', fmtHM(t.outside), CONFIG.colors.outside) +
       tile('Time inside today', fmtHM(t.inside), CONFIG.colors.inside) + `</div>`;
 
-    // Andra raden: första ut / sista in idag och längsta utflykt idag
+    // Andra raden: första ut / sista in idag, längsta utflykt idag och IR-sensorernas läge
     const todayValid = valid.filter(e => e.ts >= todayStart && e.ts <= nowMs);
     const firstOut = todayValid.find(e => e.state === 'OUTSIDE');
     const lastIn = [...todayValid].reverse().find(e => e.state === 'INSIDE');
@@ -204,6 +273,7 @@
       tile('First out / last in today', `${firstOut ? fmtHMclock(firstOut.ts) : '–'} / ${lastIn ? fmtHMclock(lastIn.ts) : '–'}`, CONFIG.colors.excursionsSolid) +
       tile('Longest excursion today', lx ? fmtHM(lx.len) : '–', CONFIG.colors.outside,
         lx ? `from ${fmtHMclock(lx.start)}${lx.ongoing ? ' · ongoing' : ''}` : 'no excursion yet') +
+      (CONFIG.sensorStatusUrl ? sensorTile(mob) : '') +
       `</div>`;
 
     // Pil: veckans värde jämfört med snittveckan vid samma punkt i veckan (±10 % = ≈)
@@ -1120,6 +1190,7 @@
     const nowMs = Math.max(Date.now(), lastTs);                      // skydd mot klockskillnad
     renderAge(nowMs);
     renderStats(events, nowMs);
+    loadSensors();
     renderPie(events, nowMs);
     renderChart(events, nowMs);
     renderTrend(events, nowMs);
@@ -1129,10 +1200,10 @@
     renderWeather();
   }
 
-  const VERSION = 'v4.5';
+  const VERSION = 'v5.2';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: `${VERSION} · 2026-12-21 "Compared with..." flyttad 1 px åt höger` };
+  window.CatStats = { refresh, version: `${VERSION} · 2026-12-21 IR sensors visar orsaken när det saknas data` };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
