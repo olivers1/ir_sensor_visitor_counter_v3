@@ -35,7 +35,8 @@ from secrets import db_user, db_password, db_name
 #                   the last. In and out on the same side (PEEK) is logged but no longer stored as a passage.
 #                   The first sensor to trigger is taken from the raw samples, not from the verified state, so a
 #                   fast cat that blocks both beams within one verification window is no longer INVALID.
-VERSION = "v1.4"
+# v1.5  2026-12-21  rotated debug logs are named debug_1.log, debug_2.log, ... instead of debug.log.1, ...
+VERSION = "v1.5"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -65,6 +66,16 @@ file_handler_debug = RotatingFileHandler(
     encoding="utf-8"
 )
 file_handler_debug.setLevel(logging.DEBUG if DEBUG else logging.INFO)   # INFO: spares the SD card
+def numbered_name(name):
+    """Backup files from the rotation are named debug_1.log, debug_2.log, ... instead of debug.log.1, debug.log.2, ..."""
+    base, _, number = name.rpartition(".")
+    if number.isdigit():
+        root, ext = os.path.splitext(base)
+        return f"{root}_{number}{ext}"
+    return name
+
+
+file_handler_debug.namer = numbered_name
 
 file_handler_info = RotatingFileHandler(
     filename_info,

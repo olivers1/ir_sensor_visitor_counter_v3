@@ -42,6 +42,7 @@
       sensorFree: '#2f7d4f',                 // IR-sensor fri: grön etikett "FREE"
       sensorBlocked: '#b42318',              // IR-sensor blockerad: röd etikett "BLOCKED"
       sensorOffline: '#6B6B6B',              // ingen aktuell data: grå etikett "NO SIGNAL" / "NO DATA"
+      sensorTile: '#8B7EC8',                 // vänsterkanten på rutan "IR sensors": dämpad violett, egen färg eftersom rutan visar hårdvaran, inte katten
     },
     inkSecondary: '#666666',
     inkPrimary: getComputedStyle(document.documentElement).color || '#1a1a1a',
@@ -203,7 +204,7 @@
     const why = !s ? '' : s.error ? s.error
       : !rows.length ? 'the table sensor_status is empty – is main.py v1.1 running?' : '';
     const whyHtml = why ? `<div style="font-size:${mob ? 10.5 : 11}px;opacity:.7;margin-top:6px;line-height:1.35;overflow-wrap:anywhere;">${why.replace(/</g, '&lt;')}</div>` : '';
-    return `<div id="cat-sensors" style="flex:1 1 ${mob ? '100%' : '140px'};min-width:0;border-left:4px solid ${CONFIG.colors.excursionsSolid};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
+    return `<div id="cat-sensors" style="flex:1 1 ${mob ? '100%' : '140px'};min-width:0;border-left:4px solid ${CONFIG.colors.sensorTile};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
       `<div style="font-size:${mob ? 11 : 12}px;opacity:.7;">IR sensors</div>` +
       `<div style="display:grid;grid-template-columns:${cols};justify-content:start;align-items:center;gap:${mob ? '4px 10px' : '6px 12px'};margin-top:${mob ? 5 : 6}px;">` +
       cells + `</div>` + whyHtml + `</div>`;
@@ -1267,12 +1268,12 @@
     renderWeather();
   }
 
-  const VERSION = 'v6.0';
+  const VERSION = 'v6.1';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
   window.CatStats = {
     refresh, dataChanged, schedule,
-    version: `${VERSION} · 2026-12-21 egen takt per del av sidan, pausar när fliken är dold`,
+    version: `${VERSION} · 2026-12-21 IR sensors-rutan har egen kantfärg (dämpad violett)`,
   };
 
   document.addEventListener('DOMContentLoaded', () => {
