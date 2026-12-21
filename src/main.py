@@ -16,6 +16,8 @@ import threading
 import json
 import queue
 import signal
+import collections
+import math
 from secrets import db_user, db_password, db_name
 
 # Version (vMAJOR.MINOR): MAJOR for new or changed functions, MINOR for small adjustments.
@@ -36,7 +38,15 @@ from secrets import db_user, db_password, db_name
 #                   The first sensor to trigger is taken from the raw samples, not from the verified state, so a
 #                   fast cat that blocks both beams within one verification window is no longer INVALID.
 # v1.5  2026-12-21  rotated debug logs are named debug_1.log, debug_2.log, ... instead of debug.log.1, ...
-VERSION = "v1.5"
+# v1.6  2026-12-21  debug buffer: all debug lines from the last 2 minutes are kept in memory instead of being
+#                   written to the SD card. The buffer is written to debug.log when two EXIT or two ENTRY come in
+#                   a row, or on a PEEK, and again 2 minutes after the event when both sensors are free (the
+#                   lines after it). CAT_OBSERVER_DEBUG=1 still writes everything to debug.log live, as before.
+# v1.7  2026-12-21  a logged window is split where both beams have been free for at least 0.5 s, and each part is
+#                   evaluated on its own. Two passages within the 5 s wait (e.g. out and straight back in) are
+#                   now stored as two observations instead of cancelling each other out as a PEEK. A short blip
+#                   next to a real passage (the flap swinging, a sniff at a sensor) is ignored, not stored.
+VERSION = "v1.7"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -51,7 +61,10 @@ mcp = MCP.MCP3008(spi, cs)  # create the mcp object
 # setup logging to files
 filename_debug = "/var/log/cat_observer_app/debug.log"  #"debug.log"
 filename_info = "/var/log/cat_observer_app/info.log"    #"info.log"
-DEBUG = os.environ.get("CAT_OBSERVER_DEBUG") == "1"   # per-sample debug logging (~10 kB/s) only when asked for
+LIVE_DEBUG = os.environ.get("CAT_OBSERVER_DEBUG") == "1"   # everything to debug.log live (~22 kB/s, ~30 min history)
+DEBUG = True                    # debug lines are always created: kept in the memory buffer (or written live with LIVE_DEBUG)
+DEBUG_BUFFER_SECONDS = 120      # the buffer holds the debug lines from this many seconds back
+DEBUG_FOLLOWUP_SECONDS = 120    # the lines after an event are written this long after it, once both sensors are free
 PENDING_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pending_observations.json")  # unsaved observations
 # logging handlers
 console = logging.StreamHandler()
@@ -65,7 +78,7 @@ file_handler_debug = RotatingFileHandler(
     backupCount=5,         # keep 5 old file
     encoding="utf-8"
 )
-file_handler_debug.setLevel(logging.DEBUG if DEBUG else logging.INFO)   # INFO: spares the SD card
+file_handler_debug.setLevel(logging.DEBUG)   # gets the buffer when an event is written (or everything with LIVE_DEBUG)
 def numbered_name(name):
     """Backup files from the rotation are named debug_1.log, debug_2.log, ... instead of debug.log.1, debug.log.2, ..."""
     base, _, number = name.rpartition(".")
@@ -85,12 +98,62 @@ file_handler_info = RotatingFileHandler(
     encoding='utf-8'
 )
 file_handler_info.setLevel(logging.INFO)
-# logging config
+
+
+class DebugBuffer(logging.Handler):
+    """
+    Keeps every log line (DEBUG and up) from the last `seconds` seconds in memory instead of on the SD card.
+    dump() writes the lines that have not been written before to `target` (the debug.log handler), between two
+    marker lines, so the same line never appears twice in debug.log. Lines are formatted only when written.
+    2 minutes is ~31 000 lines (~20-30 MB of RAM on the Pi).
+    """
+    def __init__(self, seconds, target):
+        super().__init__(level=logging.DEBUG)
+        self.seconds = seconds
+        self.target = target
+        self.records = collections.deque()
+        self.buf_lock = threading.Lock()
+        self.dumped_until = 0.0         # created-time of the last line already written to debug.log
+
+    def emit(self, record):
+        with self.buf_lock:
+            self.records.append(record)
+            limit = record.created - self.seconds
+            while self.records and self.records[0].created < limit:
+                self.records.popleft()
+
+    def dump(self, title):
+        """Writes the buffered lines not written before. Returns the number of lines written."""
+        with self.buf_lock:
+            records = [r for r in self.records if r.created > self.dumped_until]
+            if records:
+                self.dumped_until = records[-1].created
+        def marker(text):
+            return logging.LogRecord("cat_observer", logging.INFO, __file__, 0, text, None, None, func="debug_buffer")
+        span = (f"{time.strftime('%H:%M:%S', time.localtime(records[0].created))}-"
+                f"{time.strftime('%H:%M:%S', time.localtime(records[-1].created))}") if records else "no new lines"
+        self.target.acquire()
+        try:
+            self.target.emit(marker(f"===== DEBUG BUFFER START: {title} ({len(records)} lines, {span}) ====="))
+            for r in records:
+                self.target.emit(r)
+            self.target.emit(marker(f"===== DEBUG BUFFER END: {title} ====="))
+        finally:
+            self.target.release()
+        return len(records)
+
+
+# logging config: info.log and the terminal get INFO; debug.log gets the debug buffer when an event happens
+# (or everything live with CAT_OBSERVER_DEBUG=1)
+debug_buffer = None if LIVE_DEBUG else DebugBuffer(DEBUG_BUFFER_SECONDS, file_handler_debug)
 logging.basicConfig(
-    level=logging.DEBUG if DEBUG else logging.INFO, handlers=[console, file_handler_debug, file_handler_info],
+    level=logging.DEBUG,
+    handlers=[console, file_handler_info] + ([file_handler_debug] if LIVE_DEBUG else [debug_buffer]),
     style="{",
     format="{asctime} - {funcName} - {levelname}: {message}",
     )
+if not LIVE_DEBUG:     # debug.log is not among basicConfig's handlers then, so it gets the same format here
+    file_handler_debug.setFormatter(logging.Formatter("{asctime} - {funcName} - {levelname}: {message}", style="{"))
 
 class SensorTrigState(Enum):
     NO_TRIG = 0
@@ -471,6 +534,9 @@ class TrigEvaluationManager:
         self.writer = ObservationWriter(PENDING_FILE)   # writes observations; keeps them if the database is down
         self.max_logging_time = 60      # s: LOGGING that has not ended after this is stopped and stored as INVALID
         self.logging_started = None     # time.monotonic() when LOG_START was entered
+        self.last_valid_direction = None    # last stored ENTRY/EXIT (INVALID ignored), to spot two in a row
+        self.debug_followup_at = None       # time.monotonic() when the lines after an event are written to debug.log
+        self.debug_followup_title = ""
 
     def run(self):
         logging.info("cat_observer main.py %s started", VERSION)
@@ -478,6 +544,7 @@ class TrigEvaluationManager:
             self.sensors.append(IrSensor(sensor_id, self.sensor_trig_threshold))
         self.status_publisher.start()   # publishes the sensors' free/blocked state to the database for the web page
         self.writer.start()
+        self.last_valid_direction = self._load_last_valid_direction()
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))   # systemctl stop: unsaved observations are kept on disk
         try:
             self._loop()
@@ -508,6 +575,7 @@ class TrigEvaluationManager:
             
             self.update_logging_state()
             logging.debug("current_state: %s", self.current_state.name)
+            self._check_debug_followup()
 
     def verify_sensor_trig_states(self):
         # add samples to consecutive_trigs_array
@@ -735,51 +803,138 @@ class TrigEvaluationManager:
             return None, "peek: in and out on the same side"
         return (MovingDirection.EXIT if came == self.ONLY0 else MovingDirection.ENTRY), "ok"
 
+    MIN_SPLIT_GAP_S = 0.5   # both beams free at least this long between two passages in the same logged window
+
+    def _segments(self, rows):
+        """Splits the logged window where both beams have been free for at least MIN_SPLIT_GAP_S. A shorter pause
+        (the flap swinging back, a cat that hesitates) stays part of the same passage. Returns the (start, end)
+        sample ranges (end exclusive) of the parts in which a beam was blocked."""
+        min_gap = max(1, math.ceil(self.MIN_SPLIT_GAP_S * self.readout_frequency))
+        segments, start, last_busy, free_run = [], None, None, 0
+        for k in range(len(rows[0])):
+            if any(row[k] for row in rows):
+                if start is None:
+                    start = k
+                elif free_run >= min_gap:
+                    segments.append((start, last_busy + 1))
+                    start = k
+                last_busy, free_run = k, 0
+            else:
+                free_run += 1
+        if start is not None:
+            segments.append((start, last_busy + 1))
+        return segments
+
+    def _segment_timestamp(self, window, end):
+        """Observation time of a part: its last raw sample where a beam was blocked (as before)."""
+        i = window[end - 1]
+        return max(self.sensor_handler.get_log_sample(s, i).timestamp for s in range(self.number_of_sensors))
+
     def evaluate_logs(self):
         window = self._raw_window()
         rows = self._raw_trig_rows(window)
-        path = self._sequence_path(rows)
-        self.sequence_path = ">".join(f"{a}{b}" for a, b in path)
+        whole = self._sequence_path(rows)
+        self.sequence_path = ">".join(f"{a}{b}" for a, b in whole)
         self.first_trig_sensor_id = self._first_raw_trig_sensor(rows)
-
-        # observation time: the last raw sample where a sensor was blocked (as before)
-        self.latest_trig_timestamp = 0
-        for k, i in enumerate(window):
-            if any(row[k] for row in rows):
-                self.latest_trig_timestamp = max(self.latest_trig_timestamp,
-                                                 *(self.sensor_handler.get_log_sample(s, i).timestamp
-                                                   for s in range(self.number_of_sensors)))
-
-        logging.info("samples %d-%d, first trig (raw): sensor %s, path %s",
-                     window.start, window.stop - 1, self.first_trig_sensor_id, self.sequence_path)
+        segments = self._segments(rows)
+        logging.info("samples %d-%d, first trig (raw): sensor %s, path %s, %d part(s)",
+                     window.start, window.stop - 1, self.first_trig_sensor_id, self.sequence_path, len(segments))
         if DEBUG:
             for k, i in enumerate(window):
                 logging.debug("%d | %d %d", self.sensor_handler.get_log_sample(0, i).timestamp,
                               int(rows[0][k]), int(rows[1][k]))
-
-        if self._detect_moving_direction(path):
-            self._write_to_database()
-
-    def _detect_moving_direction(self, path):
-        """Determines ENTRY / EXIT / INVALID from the sequence of states. Returns False for a PEEK (nothing stored)."""
-        direction, reason = self._classify(path)
-        if direction is None:
-            logging.info("not a passage (%s): %s", reason, self.sequence_path)
-            return False
-        if direction != MovingDirection.INVALID and self.first_trig_sensor_id is not None \
-                and self.first_trig_sensor_id != (0 if direction == MovingDirection.EXIT else 1):
-            # the first raw trig was on the other side (e.g. a sniff at the far sensor before the passage): only noted
-            logging.info("note: sensor %d was blocked first, before the passage itself", self.first_trig_sensor_id)
-        self.identified_moving_direction = [self.latest_trig_timestamp, direction]
-        logging.info("%s: detected moving direction (%s, path %s)", direction.name, reason, self.sequence_path)
-        return True
-
-    def _write_to_database(self):
-        # handed to ObservationWriter: written in its own thread and kept (also on disk) if the database is down
-        if len(self.identified_moving_direction) < 2 or not self.identified_moving_direction[0]:
-            logging.error("No result to store: %s", self.identified_moving_direction)
+        if not segments:
+            logging.warning("no blocked beam in the logged window: nothing to store")
             return
-        timestamp, direction = self.identified_moving_direction[0], self.identified_moving_direction[1]
+
+        # Each part on its own: (direction or None for PEEK, reason, timestamp, path, first trig sensor)
+        parts = []
+        for a, b in segments:
+            part_rows = [row[a:b] for row in rows]
+            path = self._sequence_path(part_rows)
+            direction, reason = self._classify(path)
+            parts.append((direction, reason, self._segment_timestamp(window, b), path,
+                          self._first_raw_trig_sensor(part_rows)))
+        self.latest_trig_timestamp = parts[-1][2]
+
+        # No part where both beams were blocked at the same time: one INVALID for the window, as before
+        if not any(self.BOTH in p[3] for p in parts):
+            logging.info("INVALID: detected moving direction (%s, path %s)", parts[0][1], self.sequence_path)
+            self._write_to_database(self.latest_trig_timestamp, MovingDirection.INVALID)
+            return
+
+        events = []
+        for direction, reason, timestamp, path, first in parts:
+            text = ">".join(f"{a}{b}" for a, b in path)
+            if self.BOTH not in path:
+                # a blip next to a real passage (the flap swinging, a sniff at one sensor): not an observation
+                logging.info("ignored part (%s): %s", reason, text)
+                continue
+            if direction is None:
+                logging.info("not a passage (%s): %s", reason, text)
+                events.append("PEEK")
+                continue
+            if direction != MovingDirection.INVALID and first is not None \
+                    and first != (0 if direction == MovingDirection.EXIT else 1):
+                logging.info("note: sensor %d was blocked first, before the passage itself", first)
+            logging.info("%s: detected moving direction (%s, path %s)", direction.name, reason, text)
+            if direction in (MovingDirection.ENTRY, MovingDirection.EXIT):
+                if direction == self.last_valid_direction:
+                    events.append(f"two {direction.name} in a row")
+                self.last_valid_direction = direction
+            self._write_to_database(timestamp, direction)
+        if events:
+            self._debug_event(" + ".join(events))    # one debug dump per window, even if it held several events
+
+    # ---------- Debug buffer (v1.6) ----------
+    def _debug_event(self, title):
+        """Writes the debug lines from the last DEBUG_BUFFER_SECONDS to debug.log, and schedules the lines after
+        the event to be written DEBUG_FOLLOWUP_SECONDS later (the sensors are free at this point: the passage has
+        just been evaluated after 5 s without trigs)."""
+        if debug_buffer is None:
+            logging.info("Event: %s (debug.log is written live)", title)
+            return
+        if self.debug_followup_at is not None:      # an earlier event is still waiting for its lines after
+            debug_buffer.dump(f"after {self.debug_followup_title}")
+        n = debug_buffer.dump(f"before {title}")
+        logging.info("Event: %s, %d debug lines written to debug.log, the lines after follow in %d s",
+                     title, n, DEBUG_FOLLOWUP_SECONDS)
+        self.debug_followup_at = time.monotonic() + DEBUG_FOLLOWUP_SECONDS
+        self.debug_followup_title = title
+
+    def _check_debug_followup(self):
+        """DEBUG_FOLLOWUP_SECONDS after an event: write the lines since then, once both sensors are free (NO_TRIG)."""
+        if self.debug_followup_at is None or time.monotonic() < self.debug_followup_at:
+            return
+        if self.update_sensors_state() != SensorsState.NO_TRIG:
+            return                              # a sensor is blocked right now: wait until both are free
+        n = debug_buffer.dump(f"after {self.debug_followup_title}")
+        logging.info("Event: %s, %d debug lines after it written to debug.log", self.debug_followup_title, n)
+        self.debug_followup_at = None
+
+    def _load_last_valid_direction(self):
+        """The last stored ENTRY/EXIT, so two in a row are spotted also across a restart."""
+        try:
+            conn = db_connect()
+            try:
+                cur = conn.cursor()
+                cur.execute("SELECT moving_direction FROM observations WHERE moving_direction IN ('ENTRY', 'EXIT') "
+                            "ORDER BY timestamp DESC LIMIT 1")
+                row = cur.fetchone()
+                cur.close()
+            finally:
+                conn.close()
+            return MovingDirection(row[0]) if row else None
+        except Exception as e:
+            logging.warning("Could not read the last stored direction (%s): two in a row is checked from the next passage", e)
+            return None
+
+    def _write_to_database(self, timestamp, direction):
+        # handed to ObservationWriter: written in its own thread and kept (also on disk) if the database is down
+        if not timestamp:
+            logging.error("No timestamp for %s: not stored", direction.name)
+            return
+        self.identified_moving_direction = [timestamp, direction]
         self.writer.add(timestamp, direction.name)
         logging.info("DB: %s %d queued for writing", direction.name, timestamp)
 
