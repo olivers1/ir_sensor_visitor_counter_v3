@@ -19,7 +19,8 @@
     weatherEnabled: true,               // visa väder (kräver weather-widget.js bredvid sidan)
     weatherScriptUrl: 'weather-widget.js',
     weatherRefreshMs: 30 * 60 * 1000,   // hur ofta vädret hämtas om (SMHI uppdaterar timvis)
-    refreshMs: 10000,                   // automatisk uppdatering (ms): var 10:e sekund
+    refreshMs: 1000,                    // automatisk uppdatering (ms): varje sekund
+    timelineEnabled: true,              // visa "Timeline – Last Seven Days" (inne/ute per dygn) under veckodiagrammet
     mobileMaxWidth: 640,                // fönsterbredd (px) som räknas som mobil: då används mobilanpassad layout
     colors: {
       excursions: 'rgba(184,184,184,0.5)',
@@ -29,6 +30,8 @@
       excursionsSolid: '#D6D6D6',            // samma ljusgrå färg som ogenomskinlig skiva
       inside: '#D96B43',
       outside: '#3B82F6',
+      noData: 'repeating-linear-gradient(135deg, rgba(128,128,128,0.35) 0 3px, rgba(128,128,128,0.12) 3px 6px)',  // tidslinjen: före första observationen
+      future: 'rgba(128,128,128,0.10)',      // tidslinjen: resten av dagens dygn
     },
     inkSecondary: '#666666',
     inkPrimary: getComputedStyle(document.documentElement).color || '#1a1a1a',
@@ -102,6 +105,25 @@
     return { inside, outside };
   }
 
+  // Längsta utflykt som började i [from, now]: från EXIT till nästa ENTRY (upprepade EXIT räknas som samma utflykt).
+  // Pågår utflykten fortfarande räknas den fram till nu.
+  function longestExcursion(valid, from, now) {
+    let best = null;
+    for (let i = 0; i < valid.length; i++) {
+      const e = valid[i];
+      if (e.state !== 'OUTSIDE' || e.ts < from || e.ts > now) continue;
+      if (i > 0 && valid[i - 1].state === 'OUTSIDE') continue;
+      let j = i + 1;
+      while (j < valid.length && valid[j].state !== 'INSIDE') j++;
+      const ongoing = j >= valid.length;
+      const len = (ongoing ? now : valid[j].ts) - e.ts;
+      if (!best || len > best.len) best = { start: e.ts, len, ongoing };
+    }
+    return best;
+  }
+
+  const fmtHMclock = ms => fmtClock(ms).slice(0, 5);               // hh:mm (UTC+1)
+
   // ---------- Statistik ----------
   function renderStats(events, nowMs) {
     const el = document.getElementById(CONFIG.statsContainerId);
@@ -163,13 +185,26 @@
       `<div style="font-size:32px;font-weight:700;line-height:1.2;">${state}${longBadge}</div>` +
       `<div style="font-size:13px;opacity:.92;">${lastValid ? `Last passage ${fmtClock(lastValid.ts)}, ${fmtDate(lastValid.ts)} · ${fmtAgo(sinceMs)} ago` : 'No data'}</div></div>`;
 
-    const tile = (label, value, color) =>
+    const tile = (label, value, color, note) =>
       `<div style="flex:1 1 ${mob ? 84 : 140}px;min-width:0;border-left:4px solid ${color};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
-      `<div style="font-size:${mob ? 11 : 12}px;opacity:.7;">${label}</div><div style="font-size:${mob ? 15 : 22}px;font-weight:700;white-space:nowrap;">${value}</div></div>`;
-    const todayRow = `<div style="width:100%;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:${mob ? 6 : 10}px;margin-bottom:16px;">` +
+      `<div style="font-size:${mob ? 11 : 12}px;opacity:.7;">${label}</div><div style="font-size:${mob ? 15 : 22}px;font-weight:700;white-space:nowrap;">${value}</div>` +
+      (note ? `<div style="font-size:${mob ? 10.5 : 12}px;opacity:.7;margin-top:2px;">${note}</div>` : '') + `</div>`;
+    const rowStyle = `width:100%;box-sizing:border-box;display:flex;flex-wrap:wrap;gap:${mob ? 6 : 10}px;`;
+    const todayRow = `<div style="${rowStyle}margin-bottom:${mob ? 6 : 10}px;">` +
       tile('Excursions today', countExcursions(events, todayStart, nowMs + 1), CONFIG.colors.excursionsSolid) +
       tile('Time outside today', fmtHM(t.outside), CONFIG.colors.outside) +
       tile('Time inside today', fmtHM(t.inside), CONFIG.colors.inside) + `</div>`;
+
+    // Andra raden: första ut / sista in idag och längsta utflykt idag
+    const todayValid = valid.filter(e => e.ts >= todayStart && e.ts <= nowMs);
+    const firstOut = todayValid.find(e => e.state === 'OUTSIDE');
+    const lastIn = [...todayValid].reverse().find(e => e.state === 'INSIDE');
+    const lx = longestExcursion(valid, todayStart, nowMs);
+    const todayRow2 = `<div style="${rowStyle}margin-bottom:16px;">` +
+      tile('First out / last in today', `${firstOut ? fmtHMclock(firstOut.ts) : '–'} / ${lastIn ? fmtHMclock(lastIn.ts) : '–'}`, CONFIG.colors.excursionsSolid) +
+      tile('Longest excursion today', lx ? fmtHM(lx.len) : '–', CONFIG.colors.outside,
+        lx ? `from ${fmtHMclock(lx.start)}${lx.ongoing ? ' · ongoing' : ''}` : 'no excursion yet') +
+      `</div>`;
 
     // Pil: veckans värde jämfört med snittveckan vid samma punkt i veckan (±10 % = ≈)
     const arrow = (v, ref) => (!ref ? '' : Math.abs(v / ref - 1) < 0.1 ? ' ≈' : v > ref ? ' ▲' : ' ▼');
@@ -200,11 +235,11 @@
     const weekLegend = pace
       ? `<div style="font-size:${mob ? 10.5 : 12}px;opacity:.6;margin-top:8px;line-height:1.5;padding-left:${mob ? 3 : 8}px;">` +
         `<div><span style="white-space:nowrap;">${tri(true)}above average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">${tri(false)}below average</span> &nbsp;·&nbsp; <span style="white-space:nowrap;">≈ about average (within ±10&nbsp;%)</span></div>` +
-        `<div style="margin-left:-0.06em;">Compared with an average week at the same point of the week.</div></div>`
+        `<div style="margin-left:calc(1px - 0.06em);">Compared with an average week at the same point of the week.</div></div>`
       : '';
 
     const footer = `<div style="font-size:12px;opacity:.6;margin-top:10px;">Updated ${fmtClock(nowMs)}, ${fmtDate(nowMs)}</div>`;
-    el.innerHTML = statusCard + todayRow + weekTable + weekLegend + footer;
+    el.innerHTML = statusCard + todayRow + todayRow2 + weekTable + weekLegend + footer;
   }
 
   // ---------- Cirkeldiagram (idag) ----------
@@ -387,7 +422,7 @@
     pie.options.layout.padding = mob ? { top: 6, bottom: 6, left: 72, right: 72 } : { top: 10, bottom: 10, left: 130, right: 130 };
     setWrapHeight(pie.canvas, 280);
     pie.options.rotation = 0;                                       // första tårtbiten (Time outside) startar vid 90° (klockan 12), medurs
-    pie.update();
+    pie.update('none');                                             // ingen animation: sidan uppdateras varje sekund
   }
 
   function renderPie(events, nowMs) {
@@ -537,7 +572,7 @@
       chart.options.layout.padding.right = mob ? 26 + (weatherDays ? WX_COL : 0) : 0;
       chart.options.scales[eAx].max = y1max;
       chart.options.scales[eAx].ticks.stepSize = y1max / 4;
-      chart.update();
+      chart.update('none');
       return;
     }
     if (chart) { chart.destroy(); chart = null; }                     // läget har bytts (mobil <-> skrivbord): bygg om
@@ -792,7 +827,7 @@
       ds.forEach((d, i) => { trendChart.data.datasets[2 * i].data = d.avg; trendChart.data.datasets[2 * i + 1].data = d.trend; });
       trendChart.options.scales.y.max = ym;
       trendChart.options.scales.y.ticks.stepSize = TREND_STEP;
-      trendChart.update();
+      trendChart.update('none');
       return;
     }
     const tick = { color: CONFIG.inkSecondary, font: { size: 11 } };
@@ -986,8 +1021,98 @@
     });
   }
 
+  // ---------- Tidslinje: senaste 7 dygnen (före veckodiagrammet) ----------
+  // En rad per dygn (idag överst), 00–24. Färgerna är desamma som i resten av sidan: inne = CONFIG.colors.inside,
+  // ute = CONFIG.colors.outside. Randigt = ingen data (före första observationen). Håll muspekaren över en del för tider.
+  let timelineHtml = '';
+
+  // Delar upp [from, to) i perioder med samma läge. Läget bärs över från senaste händelsen före from.
+  function daySegments(valid, from, to) {
+    const segs = [];
+    let state = 'UNKNOWN', i = 0, t = from;
+    while (i < valid.length && valid[i].ts <= from) { state = valid[i].state; i++; }
+    for (; i < valid.length && valid[i].ts < to; i++) {
+      if (valid[i].ts > t) segs.push({ a: t, b: valid[i].ts, state });
+      t = valid[i].ts; state = valid[i].state;
+    }
+    if (to > t) segs.push({ a: t, b: to, state });
+    return segs.reduce((m, s) => {                                   // slå ihop t.ex. två EXIT i rad till en period
+      const p = m[m.length - 1];
+      if (p && p.state === s.state && p.b === s.a) p.b = s.b; else m.push({ ...s });
+      return m;
+    }, []);
+  }
+
+  function ensureTimelineBox() {
+    let box = document.getElementById('cat-timeline');
+    if (box) return box;
+    const base = document.getElementById(CONFIG.chartCanvasId);
+    const anchor = base && (base.closest('.card') || base.parentElement.parentElement);
+    if (!anchor || !anchor.parentNode) return null;
+    const h = document.createElement('h2');
+    h.textContent = 'Timeline – Last Seven Days';
+    const card = document.createElement('div');
+    card.className = 'card';
+    box = document.createElement('div');
+    box.id = 'cat-timeline';
+    card.appendChild(box);
+    // Placeras före veckodiagrammet (före dess rubrik, om den finns)
+    const prev = anchor.previousElementSibling;
+    const before = prev && /^H[1-6]$/.test(prev.tagName) ? prev : anchor;
+    anchor.parentNode.insertBefore(h, before);
+    anchor.parentNode.insertBefore(card, before);
+    return box;
+  }
+
+  function renderTimeline(events, nowMs) {
+    if (!CONFIG.timelineEnabled) return;
+    const box = ensureTimelineBox();
+    if (!box) return;
+    const valid = events.filter(e => e.state !== 'UNKNOWN');
+    const mob = isMobile();
+    const todayStart = dayStart(nowMs);
+    const col = { INSIDE: CONFIG.colors.inside, OUTSIDE: CONFIG.colors.outside, UNKNOWN: CONFIG.colors.noData };
+    const name = { INSIDE: 'Inside', OUTSIDE: 'Outside', UNKNOWN: 'No data' };
+    const pct = ms => (ms / DAY * 100).toFixed(2) + '%';
+    const labelW = mob ? 64 : 84, totW = mob ? 62 : 96, fs = mob ? 11 : 13, gap = mob ? 8 : 12;
+    const grid = [6, 12, 18].map(h =>
+      `<div style="position:absolute;top:0;bottom:0;left:${h / 24 * 100}%;width:1px;background:rgba(255,255,255,0.6);"></div>`).join('');
+
+    let rows = '';
+    for (let d = 0; d < 7; d++) {
+      const from = todayStart - d * DAY;
+      const to = Math.min(from + DAY, nowMs);                        // idag: fram till nu, resten är tomt
+      const segs = daySegments(valid, from, to);
+      const out = segs.reduce((a, s) => a + (s.state === 'OUTSIDE' ? s.b - s.a : 0), 0);
+      const bars = segs.map(s => {
+        const end = s.b >= from + DAY ? '24:00' : fmtHMclock(s.b);
+        return `<div title="${name[s.state]} ${fmtHMclock(s.a)}–${end} (${fmtHM(s.b - s.a)})" ` +
+          `style="position:absolute;top:0;bottom:0;left:${pct(s.a - from)};width:${pct(s.b - s.a)};background:${col[s.state]};"></div>`;
+      }).join('');
+      rows += `<div style="display:flex;align-items:center;gap:${gap}px;">` +
+        `<div style="width:${labelW}px;flex:none;font-size:${fs}px;white-space:nowrap;${d === 0 ? 'font-weight:700;' : ''}">${WEEKDAYS[shifted(from).getUTCDay()]} ${fmtDM(from)}</div>` +
+        `<div style="position:relative;flex:1;min-width:0;height:${mob ? 20 : 24}px;border-radius:5px;overflow:hidden;background:${CONFIG.colors.future};">${bars}${grid}</div>` +
+        `<div style="width:${totW}px;flex:none;text-align:right;font-size:${fs}px;white-space:nowrap;">${fmtHM(out)}</div></div>`;
+    }
+
+    const ticks = `<div style="display:flex;gap:${gap}px;font-size:11px;color:${CONFIG.inkSecondary};">` +
+      `<div style="width:${labelW}px;flex:none;"></div><div style="position:relative;flex:1;height:14px;">` +
+      [0, 6, 12, 18, 24].map(h =>
+        `<span style="position:absolute;left:${h / 24 * 100}%;transform:translateX(${h === 0 ? '0' : h === 24 ? '-100%' : '-50%'});">${pad(h)}</span>`).join('') +
+      `</div><div style="width:${totW}px;flex:none;text-align:right;">time outside</div></div>`;
+
+    const sw = (bg, label) => `<span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:14px;height:10px;border-radius:2px;background:${bg};"></span>${label}</span>`;
+    const legend = `<div style="display:flex;flex-wrap:wrap;gap:${mob ? '6px 14px' : '16px'};margin-bottom:${CONFIG.legendGap}px;font-size:12px;color:${CONFIG.inkSecondary};">` +
+      sw(CONFIG.colors.outside, 'Outside') + sw(CONFIG.colors.inside, 'Inside') + sw(CONFIG.colors.noData, 'No data') + `</div>`;
+
+    const html = legend + `<div style="display:flex;flex-direction:column;gap:${mob ? 6 : 8}px;">${rows}${ticks}</div>`;
+    if (html !== timelineHtml) { box.innerHTML = html; timelineHtml = html; }   // ritas bara om när något ändrats
+  }
+
   // ---------- Publikt API ----------
+  let lastRefresh = 0;
   function refresh() {
+    lastRefresh = Date.now();
     buildHeader();
     applyHeaderLayout();
     const events = readEvents();
@@ -998,19 +1123,22 @@
     renderPie(events, nowMs);
     renderChart(events, nowMs);
     renderTrend(events, nowMs);
+    renderTimeline(events, nowMs);
     fitHeader();
     renderVersionTag();
     renderWeather();
   }
 
-  const VERSION = 'v3.3';
+  const VERSION = 'v4.5';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: `${VERSION} · 2026-12-18 statusrutans färg följer alltid inne/ute` };
+  window.CatStats = { refresh, version: `${VERSION} · 2026-12-21 "Compared with..." flyttad 1 px åt höger` };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
-    setInterval(refresh, CONFIG.refreshMs);
+    // Varje sekund. index.php anropar också refresh() när ny data hämtats; då hoppas den här över så att det
+    // inte ritas två gånger samma sekund. Klockor och "ago"-tider tickar ändå vidare om hämtningen skulle misslyckas.
+    setInterval(() => { if (Date.now() - lastRefresh >= CONFIG.refreshMs - 150) refresh(); }, CONFIG.refreshMs);
     // Rita om när fönstrets bredd ändras (t.ex. vrida mobilen eller ändra fönsterstorlek)
     let lastW = window.innerWidth, timer = null;
     window.addEventListener('resize', () => {

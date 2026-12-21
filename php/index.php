@@ -132,7 +132,7 @@
         </div>
     </div>
 
-    <h2>Last Seven Days</h2>
+    <h2>Daily Summary – Last Seven Days</h2>
     <div class="card">
         <div class="chart-wrap">
             <canvas id="cat-chart"></canvas>
@@ -171,50 +171,62 @@
 <script src="cat_stats.js?v=<?php echo filemtime(__DIR__ . '/cat_stats.js'); ?>"></script>
 
 <script>
-let editing = false;   // true while a row is being edited: pauses the 10 s refresh so the edit isn't wiped
+let editing = false;   // true while a row is being edited: pauses the 1 s refresh so the edit isn't wiped
+let loading = false;   // true while a request is running: a slow answer never stacks up new requests
+let lastJson = '';     // the table is only rebuilt when the data has changed (so buttons aren't replaced mid-click)
+let forceNext = false; // a forced rebuild asked for while a request was running is done by the next request
 
-async function loadData() {
-    if (editing) return;
+async function loadData(force) {
+    if (force === true) forceNext = true;
+    if (editing || loading) return;
+    loading = true;
     try {
         const response = await fetch('fetch_observations.php', { cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const data = await response.json();
         const observations = data.observations || [];
+        const json = JSON.stringify(observations);
 
-        const tbody = document.getElementById('table-body');
-        tbody.innerHTML = '';
+        if (forceNext || json !== lastJson) {
+            forceNext = false;
+            lastJson = json;
+            const tbody = document.getElementById('table-body');
+            tbody.innerHTML = '';
 
-        const dups = findRepeats(observations);   // timestamps of rows that repeat the previous valid direction
+            const dups = findRepeats(observations);   // timestamps of rows that repeat the previous valid direction
 
-        observations.forEach(row => {
-            const tr = document.createElement('tr');
-            const ts = String(row.timestamp);
-            const dirTd = document.createElement('td');
-            dirTd.dataset.dir = row.movement_direction;     // raw value (ENTRY/EXIT/INVALID) – read by cat_stats.js
-            dirTd.textContent = dirLabel(row.movement_direction);
-            if (dups.has(ts)) {
-                tr.classList.add('dup');
-                const note = document.createElement('span');
-                note.className = 'dupnote';
-                note.textContent = '⚠ repeats previous ' + dirLabel(row.movement_direction).split(' ')[0];
-                dirTd.appendChild(note);
-            }
-            const actTd = document.createElement('td');
-            actTd.className = 'row-actions';
-            showButtons(actTd, tr, row);
+            observations.forEach(row => {
+                const tr = document.createElement('tr');
+                const ts = String(row.timestamp);
+                const dirTd = document.createElement('td');
+                dirTd.dataset.dir = row.movement_direction;     // raw value (ENTRY/EXIT/INVALID) – read by cat_stats.js
+                dirTd.textContent = dirLabel(row.movement_direction);
+                if (dups.has(ts)) {
+                    tr.classList.add('dup');
+                    const note = document.createElement('span');
+                    note.className = 'dupnote';
+                    note.textContent = '⚠ repeats previous ' + dirLabel(row.movement_direction).split(' ')[0];
+                    dirTd.appendChild(note);
+                }
+                const actTd = document.createElement('td');
+                actTd.className = 'row-actions';
+                showButtons(actTd, tr, row);
 
-            const dtTd = document.createElement('td'); dtTd.textContent = formatTimestamp(row.timestamp);
-            const tsTd = document.createElement('td'); tsTd.textContent = row.timestamp;
-            tr.append(dtTd, dirTd, tsTd, actTd);
-            tbody.appendChild(tr);
-        });
+                const dtTd = document.createElement('td'); dtTd.textContent = formatTimestamp(row.timestamp);
+                const tsTd = document.createElement('td'); tsTd.textContent = row.timestamp;
+                tr.append(dtTd, dirTd, tsTd, actTd);
+                tbody.appendChild(tr);
+            });
 
-        document.getElementById('obs-count').textContent = observations.length;
+            document.getElementById('obs-count').textContent = observations.length;
+        }
 
         // The table is filled now: update statistics and charts right away
         if (window.CatStats) window.CatStats.refresh();
     } catch (err) {
         console.error('Failed to load data', err);
+    } finally {
+        loading = false;
     }
 }
 
@@ -277,10 +289,10 @@ function startEdit(actTd, tr, row) {
             const was = dirLabel(row.movement_direction), now = dirLabel(sel.value);
             const okText = '✓ Row updated: ' + formatTimestamp(row.timestamp) + '  ' + was + ' → ' + now;
             if (await sendEdit({ action: 'update', timestamp: String(row.timestamp), direction: sel.value }, okText)) {
-                editing = false; loadData();
+                editing = false; loadData(true);
             }
         }),
-        mkBtn('', 'Cancel', '✕', 'Cancel', () => { editing = false; loadData(); })
+        mkBtn('', 'Cancel', '✕', 'Cancel', () => { editing = false; loadData(true); })
     );
     sel.focus();
 }
@@ -289,7 +301,7 @@ async function deleteRow(row) {
     const when = formatTimestamp(row.timestamp) + ' ' + dirLabel(row.movement_direction);
     if (!confirm('Delete this observation?\n' + when)) return;
     const okText = '✓ Row deleted: ' + when;
-    if (await sendEdit({ action: 'delete', timestamp: String(row.timestamp) }, okText)) loadData();
+    if (await sendEdit({ action: 'delete', timestamp: String(row.timestamp) }, okText)) loadData(true);
 }
 
 // Sends the change to edit_observation.php. The password is asked for once per browser session (sessionStorage).
@@ -349,7 +361,7 @@ updateDateTime();
 setInterval(updateDateTime, 1000);
 
 loadData();
-setInterval(loadData, 10000);   // fetch new observations every 10 seconds
+setInterval(loadData, 1000);    // fetch new observations every second
 </script>
 
 </body>
