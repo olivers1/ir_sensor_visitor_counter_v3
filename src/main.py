@@ -19,7 +19,9 @@ from secrets import db_user, db_password, db_name
 # v1.0  2026-12-21  the version as it was before version numbering
 # v1.1  2026-12-21  the IR sensors' current state (free/blocked) is written to the table sensor_status
 #                   (own thread, every change + every 5 s) so that the web page can show it live
-VERSION = "v1.1"
+# v1.2  2026-12-21  "movement" renamed to "moving" (MovingDirection, identified_moving_direction,
+#                   _detect_moving_direction); the database column is now observations.moving_direction
+VERSION = "v1.2"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -203,7 +205,7 @@ class SetLogIndex(Enum):
     START = 1
 
 
-class MovementDirection(Enum):
+class MovingDirection(Enum):
     ENTRY = "ENTRY"
     EXIT = "EXIT"
     INVALID = "INVALID"
@@ -341,8 +343,8 @@ class TrigEvaluationManager:
         self.sensor_mean_values_part2 = []
         self.first_trig_sensor_id = None    # stores and in value referring to sensor_id of the sensor that trigged first
         self.latest_trig_timestamp = 0      # the latest/highest timestamp of any of the sensors that trigged
-        self.identified_movement_direction = []
-        self.all_sensors_trigged_simultaniously = False     # keeps track of if both sensors were trigged at the same any time during logging. Used for validating the _detect_movement_direction() 
+        self.identified_moving_direction = []
+        self.all_sensors_trigged_simultaniously = False     # keeps track of if both sensors were trigged at the same any time during logging. Used for validating the _detect_moving_direction() 
         self.latest_sensor_values = [0] * self.number_of_sensors  # latest analog value per sensor (read by SensorStatusPublisher)
         self.status_publisher = SensorStatusPublisher(self)
 
@@ -552,7 +554,7 @@ class TrigEvaluationManager:
         self.sensor_mean_values_part1 = self._compute_sensor_means(self.sensor_trig_arrays_part1)
         self.sensor_mean_values_part2 = self._compute_sensor_means(self.sensor_trig_arrays_part2)
 
-        # print all conditions required for valid movement direction
+        # print all conditions required for valid moving direction
         logging.info("all sensors trigged simultaniously minimum once: %s", self.all_sensors_trigged_simultaniously)
         logging.info("first trig sensor id: %s", self.first_trig_sensor_id)
 
@@ -576,7 +578,7 @@ class TrigEvaluationManager:
             for sample in sensor_samples:
                 logging.debug("%s | %d", sample.trig_state.name, sample.timestamp)
 
-        self._detect_movement_direction()
+        self._detect_moving_direction()
         self._write_to_database()
 
     def _compute_sensor_means(self, sensor_trig_arrays):
@@ -614,55 +616,55 @@ class TrigEvaluationManager:
         return sensor_trig_arrays
 
     
-    def _detect_movement_direction(self):
+    def _detect_moving_direction(self):
         """
         Determines ENTRY / EXIT / INVALID based on sensor mean timestamps and if both sensors were trigged during logging state
         Assumes exactly 2 sensors.
         """
-        self.identified_movement_direction.append(self.latest_trig_timestamp)   # add latest verified_sensor_trig timestamp
+        self.identified_moving_direction.append(self.latest_trig_timestamp)   # add latest verified_sensor_trig timestamp
         # sanity checks
         if len(self.sensor_mean_values_part1) != 2 or len(self.sensor_mean_values_part2) != 2:
-            self.identified_movement_direction.append(MovementDirection.INVALID)
-            logging.warning("%s: invalid sensor count", self.identified_movement_direction)
-            return self.identified_movement_direction
+            self.identified_moving_direction.append(MovingDirection.INVALID)
+            logging.warning("%s: invalid sensor count", self.identified_moving_direction)
+            return self.identified_moving_direction
 
         t0, t1 = self.sensor_mean_values_part1  # fetch mean value for each of the sensors in part1
         t2, t3 = self.sensor_mean_values_part2  # fetch mean value for each of the sensors in part2
         # If one or both sensors never trigged (mean value == 0)
         if t0 == 0 or t1 == 0 or t2 == 0 or t3 == 0:
-            self.identified_movement_direction.append(MovementDirection.INVALID)
-            logging.info("%s: one or both sensors never trigged", self.identified_movement_direction)
-            return self.identified_movement_direction
+            self.identified_moving_direction.append(MovingDirection.INVALID)
+            logging.info("%s: one or both sensors never trigged", self.identified_moving_direction)
+            return self.identified_moving_direction
         
         # Same timestamp → ambiguous
         if abs(t0 - t1) < 1e-6 or abs(t2 - t3) < 1e-6:
-            self.identified_movement_direction.append(MovementDirection.INVALID)
-            logging.info("%s: sensor mean values indicates sensors were trigged at same time", self.identified_movement_direction)
-            return self.identified_movement_direction
+            self.identified_moving_direction.append(MovingDirection.INVALID)
+            logging.info("%s: sensor mean values indicates sensors were trigged at same time", self.identified_moving_direction)
+            return self.identified_moving_direction
         
         # verify that all sensors were trigged at the same time, anytime during logging (overlapping sensor trig)
         if self.all_sensors_trigged_simultaniously == False:
-            self.identified_movement_direction.append(MovementDirection.INVALID)
-            logging.info("%s: sensors were never trigged at same time, anytime during logging", self.identified_movement_direction)
-            return self.identified_movement_direction
+            self.identified_moving_direction.append(MovingDirection.INVALID)
+            logging.info("%s: sensors were never trigged at same time, anytime during logging", self.identified_moving_direction)
+            return self.identified_moving_direction
 
         # direction determination
         if t0 < t1 and t2 < t3:
             expected_first = 0
-            direction = MovementDirection.EXIT
+            direction = MovingDirection.EXIT
         else:
             expected_first = 1
-            direction = MovementDirection.ENTRY
+            direction = MovingDirection.ENTRY
         
         # check which sensor that trigged first during logging state
         if self.first_trig_sensor_id != expected_first:
-            self.identified_movement_direction.append(MovementDirection.INVALID)
-            logging.info("%s: direction mismatch, order of sensors mean values does not match the first trigged sensor", self.identified_movement_direction)
+            self.identified_moving_direction.append(MovingDirection.INVALID)
+            logging.info("%s: direction mismatch, order of sensors mean values does not match the first trigged sensor", self.identified_moving_direction)
         else:
-            self.identified_movement_direction.append(direction)
-            logging.info("%s: detected movement direction", self.identified_movement_direction)
+            self.identified_moving_direction.append(direction)
+            logging.info("%s: detected moving direction", self.identified_moving_direction)
         
-        return self.identified_movement_direction
+        return self.identified_moving_direction
     
     def _write_to_database(self):
         # Connect to MariaDB Platform
@@ -685,10 +687,10 @@ class TrigEvaluationManager:
 
         # write to database
         cur.execute(
-            "INSERT INTO observations (timestamp, movement_direction) VALUES (?, ?)",
-            (self.identified_movement_direction[0], self.identified_movement_direction[1].name))
+            "INSERT INTO observations (timestamp, moving_direction) VALUES (?, ?)",
+            (self.identified_moving_direction[0], self.identified_moving_direction[1].name))
         conn.commit()
-        logging.info("DB: connected, executing insert of identified movement direction")
+        logging.info("DB: connected, executing insert of identified moving direction")
 
         # Close Connection
         conn.close()
@@ -718,7 +720,7 @@ class TrigEvaluationManager:
         self.sensor_trig_arrays_part2 = []
         self.sensor_mean_values_part1 = []
         self.sensor_mean_values_part2 = []
-        self.identified_movement_direction = []
+        self.identified_moving_direction = []
 
         # reset verified trig states
         self.verified_sensor_trig_state = [SensorTrigState.UNKNOWN for _ in range(self.number_of_sensors)]

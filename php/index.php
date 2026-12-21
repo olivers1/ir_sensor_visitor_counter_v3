@@ -171,25 +171,28 @@
 <script src="cat_stats.js?v=<?php echo filemtime(__DIR__ . '/cat_stats.js'); ?>"></script>
 
 <script>
-let editing = false;   // true while a row is being edited: pauses the 1 s refresh so the edit isn't wiped
+const POLL_MS = 4000;  // how often new observations are checked for (main.py needs ~5 s after a passage anyway)
+let editing = false;   // true while a row is being edited: pauses the polling so the edit isn't wiped
 let loading = false;   // true while a request is running: a slow answer never stacks up new requests
-let lastJson = '';     // the table is only rebuilt when the data has changed (so buttons aren't replaced mid-click)
-let forceNext = false; // a forced rebuild asked for while a request was running is done by the next request
+let lastFp = '';       // fingerprint of the table from fetch_observations.php: the full list is only sent when it changes
+let forceNext = false; // a forced rebuild asked for while a request was running is done right after it
 
 async function loadData(force) {
     if (force === true) forceNext = true;
     if (editing || loading) return;
     loading = true;
     try {
-        const response = await fetch('fetch_observations.php', { cache: 'no-store' });
+        const forced = forceNext;
+        const url = 'fetch_observations.php' + (lastFp && !forced ? '?fp=' + encodeURIComponent(lastFp) : '');
+        const response = await fetch(url, { cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const data = await response.json();
+        if (data.unchanged) return;          // nothing new: no table rebuild, no redraw of the statistics
+        lastFp = data.fp || '';
         const observations = data.observations || [];
-        const json = JSON.stringify(observations);
 
-        if (forceNext || json !== lastJson) {
-            forceNext = false;
-            lastJson = json;
+        {
+            if (forced) forceNext = false;
             const tbody = document.getElementById('table-body');
             tbody.innerHTML = '';
 
@@ -199,13 +202,13 @@ async function loadData(force) {
                 const tr = document.createElement('tr');
                 const ts = String(row.timestamp);
                 const dirTd = document.createElement('td');
-                dirTd.dataset.dir = row.movement_direction;     // raw value (ENTRY/EXIT/INVALID) – read by cat_stats.js
-                dirTd.textContent = dirLabel(row.movement_direction);
+                dirTd.dataset.dir = row.moving_direction;     // raw value (ENTRY/EXIT/INVALID) – read by cat_stats.js
+                dirTd.textContent = dirLabel(row.moving_direction);
                 if (dups.has(ts)) {
                     tr.classList.add('dup');
                     const note = document.createElement('span');
                     note.className = 'dupnote';
-                    note.textContent = '⚠ repeats previous ' + dirLabel(row.movement_direction).split(' ')[0];
+                    note.textContent = '⚠ repeats previous ' + dirLabel(row.moving_direction).split(' ')[0];
                     dirTd.appendChild(note);
                 }
                 const actTd = document.createElement('td');
@@ -221,12 +224,13 @@ async function loadData(force) {
             document.getElementById('obs-count').textContent = observations.length;
         }
 
-        // The table is filled now: update statistics and charts right away
-        if (window.CatStats) window.CatStats.refresh();
+        // The table is filled with new data: update statistics and charts right away
+        if (window.CatStats) window.CatStats.dataChanged();
     } catch (err) {
         console.error('Failed to load data', err);
     } finally {
         loading = false;
+        if (forceNext && !editing) loadData();   // a forced rebuild was asked for during the request: do it now
     }
 }
 
@@ -238,7 +242,7 @@ function findRepeats(observations) {
     const out = new Set();
     let last = null;
     [...observations].sort((a, b) => Number(a.timestamp) - Number(b.timestamp)).forEach(r => {
-        const d = String(r.movement_direction).toUpperCase();
+        const d = String(r.moving_direction).toUpperCase();
         if (d !== 'ENTRY' && d !== 'EXIT') return;
         if (d === last) out.add(String(r.timestamp));
         last = d;
@@ -280,13 +284,13 @@ function startEdit(actTd, tr, row) {
     [['ENTRY', 'IN ←'], ['EXIT', 'OUT →'], ['INVALID', 'INVALID']].forEach(([v, l]) => {
         const o = document.createElement('option');
         o.value = v; o.textContent = l;
-        if (v === String(row.movement_direction).toUpperCase()) o.selected = true;
+        if (v === String(row.moving_direction).toUpperCase()) o.selected = true;
         sel.appendChild(o);
     });
     dirTd.replaceChildren(sel);
     actTd.replaceChildren(
         mkBtn('ok', 'Save', '✓', 'Save', async () => {
-            const was = dirLabel(row.movement_direction), now = dirLabel(sel.value);
+            const was = dirLabel(row.moving_direction), now = dirLabel(sel.value);
             const okText = '✓ Row updated: ' + formatTimestamp(row.timestamp) + '  ' + was + ' → ' + now;
             if (await sendEdit({ action: 'update', timestamp: String(row.timestamp), direction: sel.value }, okText)) {
                 editing = false; loadData(true);
@@ -298,7 +302,7 @@ function startEdit(actTd, tr, row) {
 }
 
 async function deleteRow(row) {
-    const when = formatTimestamp(row.timestamp) + ' ' + dirLabel(row.movement_direction);
+    const when = formatTimestamp(row.timestamp) + ' ' + dirLabel(row.moving_direction);
     if (!confirm('Delete this observation?\n' + when)) return;
     const okText = '✓ Row deleted: ' + when;
     if (await sendEdit({ action: 'delete', timestamp: String(row.timestamp) }, okText)) loadData(true);
@@ -358,10 +362,17 @@ function updateDateTime() {
 }
 
 updateDateTime();
-setInterval(updateDateTime, 1000);
-
 loadData();
-setInterval(loadData, 1000);    // fetch new observations every second
+
+// cat_stats.js runs all recurring updates with one timer and pauses them while the tab is hidden.
+// The clock ticks on every whole second, new observations are checked for every POLL_MS.
+if (window.CatStats && window.CatStats.schedule) {
+    window.CatStats.schedule('clock', 1000, updateDateTime, { align: true });
+    window.CatStats.schedule('observations', POLL_MS, loadData);
+} else {                                    // cat_stats.js did not load: keep the table and clock working anyway
+    setInterval(updateDateTime, 1000);
+    setInterval(loadData, POLL_MS);
+}
 </script>
 
 </body>

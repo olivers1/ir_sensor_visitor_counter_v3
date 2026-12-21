@@ -3,7 +3,7 @@
 
   // ---------- Inställningar ----------
   const CONFIG = {
-    tableBodySelector: '#table-body',   // <tbody> med kolumnerna: Date & Time, Movement Direction, Timestamp (ms)
+    tableBodySelector: '#table-body',   // <tbody> med kolumnerna: Date & Time, Moving Direction, Timestamp (ms)
     columns: { ts: 2, dir: 1 },         // kolumnindex (0 = första): Timestamp (ms) i kolumn 3, Moving Direction i kolumn 2
     statsContainerId: 'cat-stats',      // <div> där statistiken skrivs ut
     chartCanvasId: 'cat-chart',         // <canvas> för diagrammet (lägg i en div med fast höjd, position: relative)
@@ -19,7 +19,11 @@
     weatherEnabled: true,               // visa väder (kräver weather-widget.js bredvid sidan)
     weatherScriptUrl: 'weather-widget.js',
     weatherRefreshMs: 30 * 60 * 1000,   // hur ofta vädret hämtas om (SMHI uppdaterar timvis)
-    refreshMs: 1000,                    // automatisk uppdatering (ms): varje sekund
+    // Uppdateringstakt (v6.0): varje del av sidan uppdateras bara så ofta som den kan ändras.
+    // Ny eller ändrad data (från index.php via CatStats.dataChanged()) ritar om allt direkt.
+    sensorPollMs: 1000,                 // IR-sensorrutan: hämtas varje sekund, ritas bara om när den ändrats
+    timeRenderMs: 60000,                // tidsberoende delar (ago, dagens tider, cirkeldiagram, dagens tidslinje): på varje minutskifte
+    weatherCheckMs: 60000,              // hur ofta det kontrolleras om vädret behöver hämtas om (se weatherRefreshMs)
     timelineEnabled: true,              // visa "Timeline – Last Seven Days" (inne/ute per dygn) under veckodiagrammet
     sensorStatusUrl: 'fetch_sensor_status.php',   // IR-sensorernas läge (fritt/blockerat), skrivs av main.py
     sensorIds: [0, 1],                  // sensorer som visas i rutan "IR sensors"
@@ -156,10 +160,22 @@
       })
       .finally(() => {
         sensorLoading = false;
+        // Rutan byts bara ut när det som syns har ändrats (sensorläge eller felmeddelande). Ändras bara tooltipen
+        // (värde och tid för senaste skrivning, var 5:e s) uppdateras den på plats i stället.
+        const html = sensorTile(isMobile());
         const el = document.getElementById('cat-sensors');
-        if (el) el.outerHTML = sensorTile(isMobile());
+        if (!el || html === shownSensorHtml) return;
+        const noTips = h => h.replace(/ title="[^"]*"/g, '');
+        if (noTips(html) === noTips(shownSensorHtml)) {
+          const tips = [...html.matchAll(/ title="([^"]*)"/g)].map(m => m[1]);
+          el.querySelectorAll('[title]').forEach((n, i) => { if (tips[i] !== undefined) n.title = tips[i]; });
+        } else {
+          el.outerHTML = html;
+        }
+        shownSensorHtml = html;
       });
   }
+  let shownSensorHtml = '';                                          // rutans HTML som syns just nu
 
   function sensorTile(mob) {
     const s = sensorStatus;
@@ -273,7 +289,7 @@
       tile('First out / last in today', `${firstOut ? fmtHMclock(firstOut.ts) : '–'} / ${lastIn ? fmtHMclock(lastIn.ts) : '–'}`, CONFIG.colors.excursionsSolid) +
       tile('Longest excursion today', lx ? fmtHM(lx.len) : '–', CONFIG.colors.outside,
         lx ? `from ${fmtHMclock(lx.start)}${lx.ongoing ? ' · ongoing' : ''}` : 'no excursion yet') +
-      (CONFIG.sensorStatusUrl ? sensorTile(mob) : '') +
+      (CONFIG.sensorStatusUrl ? (shownSensorHtml = sensorTile(mob)) : '') +
       `</div>`;
 
     // Pil: veckans värde jämfört med snittveckan vid samma punkt i veckan (±10 % = ≈)
@@ -1179,42 +1195,106 @@
     if (html !== timelineHtml) { box.innerHTML = html; timelineHtml = html; }   // ritas bara om när något ändrats
   }
 
-  // ---------- Publikt API ----------
-  let lastRefresh = 0;
-  function refresh() {
-    lastRefresh = Date.now();
-    buildHeader();
-    applyHeaderLayout();
-    const events = readEvents();
-    const lastTs = events.length ? events[events.length - 1].ts : 0;
-    const nowMs = Math.max(Date.now(), lastTs);                      // skydd mot klockskillnad
+  // ---------- Schemaläggare ----------
+  // En enda timer driver alla återkommande uppgifter, var och en i sin egen takt. Uppgifter med align: true körs
+  // på jämna gränser (t.ex. varje minutskifte), så att klockor och minuttider byter samtidigt som den riktiga klockan.
+  // När fliken är dold körs ingenting alls; när den syns igen körs alla uppgifter direkt.
+  // index.php lägger till sina egna uppgifter (hämtning av observationer, klockan) med CatStats.schedule().
+  const tasks = [];
+  let timer = null, started = false;
+
+  function schedule(name, everyMs, fn, opts) {
+    tasks.push({ name, every: everyMs, fn, align: !!(opts && opts.align), next: 0 });
+    if (started) runDue();
+  }
+
+  function runDue() {
+    clearTimeout(timer);
+    timer = null;
+    if (document.visibilityState === 'hidden' || !tasks.length) return;   // startas om av visibilitychange
+    const now = Date.now();
+    tasks.forEach(t => {
+      if (now < t.next) return;
+      t.next = t.align ? (Math.floor(now / t.every) + 1) * t.every : now + t.every;
+      try { t.fn(); } catch (e) { console.error(`CatStats: task "${t.name}" failed`, e); }
+    });
+    const due = Math.min(...tasks.map(t => t.next));
+    timer = setTimeout(runDue, Math.max(20, due - Date.now() + 5));   // +5 ms: säkert över gränsen
+  }
+
+  function runAllNow() {
+    tasks.forEach(t => { t.next = 0; });
+    runDue();
+  }
+
+  // ---------- Uppdateringar ----------
+  let events = [];                                                   // observationerna, läses från tabellen bara när datan ändrats
+  let trendDay = null;                                               // dygnet trenddiagrammet senast ritades för
+
+  const nowFor = ev => Math.max(Date.now(), ev.length ? ev[ev.length - 1].ts : 0);   // skydd mot klockskillnad
+
+  // Delar som ändras med tiden (allt visas i hela minuter): körs på varje minutskifte
+  function renderTimeBased() {
+    const nowMs = nowFor(events);
     renderAge(nowMs);
     renderStats(events, nowMs);
-    loadSensors();
+    renderPie(events, nowMs);
+    renderChart(events, nowMs);                                      // dagens stapel växer med tiden
+    renderTimeline(events, nowMs);
+    if (dayStart(nowMs) !== trendDay) { trendDay = dayStart(nowMs); renderTrend(events, nowMs); }   // nytt dygn = ny hel dag i trenden
+  }
+
+  // Ny eller ändrad data: läs om tabellen och rita om allt som bygger på observationerna
+  function dataChanged() {
+    events = readEvents();
+    const nowMs = nowFor(events);
+    trendDay = dayStart(nowMs);
+    renderAge(nowMs);
+    renderStats(events, nowMs);
     renderPie(events, nowMs);
     renderChart(events, nowMs);
     renderTrend(events, nowMs);
     renderTimeline(events, nowMs);
+  }
+
+  // Allt, inklusive layout (vid start, när fönstrets bredd ändras och när fliken visas igen)
+  function refresh() {
+    buildHeader();
+    applyHeaderLayout();
+    dataChanged();
     fitHeader();
     renderVersionTag();
     renderWeather();
   }
 
-  const VERSION = 'v5.2';
+  const VERSION = 'v6.0';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
-  window.CatStats = { refresh, version: `${VERSION} · 2026-12-21 IR sensors visar orsaken när det saknas data` };
+  window.CatStats = {
+    refresh, dataChanged, schedule,
+    version: `${VERSION} · 2026-12-21 egen takt per del av sidan, pausar när fliken är dold`,
+  };
 
   document.addEventListener('DOMContentLoaded', () => {
     refresh();
-    // Varje sekund. index.php anropar också refresh() när ny data hämtats; då hoppas den här över så att det
-    // inte ritas två gånger samma sekund. Klockor och "ago"-tider tickar ändå vidare om hämtningen skulle misslyckas.
-    setInterval(() => { if (Date.now() - lastRefresh >= CONFIG.refreshMs - 150) refresh(); }, CONFIG.refreshMs);
+    schedule('sensors', CONFIG.sensorPollMs, loadSensors);
+    schedule('time', CONFIG.timeRenderMs, renderTimeBased, { align: true });
+    schedule('weather', CONFIG.weatherCheckMs, renderWeather);       // renderWeather hämtar själv bara var 30:e minut
+    started = true;
+    runDue();
+
+    // Dold flik: allt pausas. Synlig igen: rita om allt och kör alla uppgifter direkt (tiderna kan ha gått långt).
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') { clearTimeout(timer); timer = null; return; }
+      refresh();
+      runAllNow();
+    });
+
     // Rita om när fönstrets bredd ändras (t.ex. vrida mobilen eller ändra fönsterstorlek)
-    let lastW = window.innerWidth, timer = null;
+    let lastW = window.innerWidth, resizeTimer = null;
     window.addEventListener('resize', () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => { if (window.innerWidth !== lastW) { lastW = window.innerWidth; refresh(); } }, 150);
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => { if (window.innerWidth !== lastW) { lastW = window.innerWidth; refresh(); } }, 150);
     });
   });
 })();

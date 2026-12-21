@@ -26,7 +26,7 @@ function env(string $k): string {
 // ---------- Inställningar ----------
 const TABLE       = 'observations';
 const COL_TS      = 'timestamp';
-const COL_DIR     = 'movement_direction';
+const COL_DIR     = 'moving_direction';
 const ALLOWED_DIR = ['ENTRY', 'EXIT', 'INVALID'];
 // -----------------------------------
 
