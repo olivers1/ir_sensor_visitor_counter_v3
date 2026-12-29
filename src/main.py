@@ -13,6 +13,7 @@ from logging.handlers import RotatingFileHandler
 import mariadb
 import json
 import threading
+import collections
 from secrets import db_user, db_password, db_name
 
 # Version (vMAJOR.MINOR): MAJOR for new or changed functions, MINOR for small adjustments.
@@ -25,7 +26,12 @@ from secrets import db_user, db_password, db_name
 #                   per-sample debug lines are only written while a sensor is blocked or a passage is being logged
 # v1.2.2 2026-12-29 observations are not lost when the database is down: ObservationWriter saves them to PENDING_FILE and
 #                   retries until they are written, also after a restart. Errors in the evaluation are logged
-VERSION = "v1.2.2"
+# v1.2.3 2026-12-29 rotated debug logs are named debug_1.log, debug_2.log, ... instead of debug.log.1, debug.log.2, ...
+# v1.2.4 2026-12-29 debug.log is only written when two ENTRY or two EXIT are stored in a row: the debug lines are kept in
+#                   memory (DebugBuffer) and the lines from both passages and everything in between are then written
+# v1.2.5 2026-12-29 DebugBuffer: when two ENTRY or two EXIT are detected in a row, the debug lines from 3 min before the
+#                   detection until 1 min after the sensors became free are written to debug.log, then it is emptied
+VERSION = "v1.2.5"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -55,6 +61,67 @@ file_handler_debug = RotatingFileHandler(
 )
 file_handler_debug.setLevel(logging.DEBUG)
 
+def numbered_log_name(name):
+    """Name of a rotated log file: .../debug.log.1 -> .../debug_1.log"""
+    path, number = name.rsplit(".", 1)
+    root, ext = os.path.splitext(path)
+    return f"{root}_{number}{ext}"
+
+file_handler_debug.namer = numbered_log_name
+file_handler_debug.setFormatter(logging.Formatter("%(message)s"))   # the lines from DebugBuffer are already formatted
+
+class DebugBuffer(logging.Handler):
+    """
+    Keeps the log lines (all levels) from the last seconds_before in memory. start_event() is called when two ENTRY or
+    two EXIT in a row are detected: from then on nothing is dropped, and when both sensors have been free for
+    seconds_after everything is written to debug.log and the buffer is emptied.
+    """
+    def __init__(self, file_handler, seconds_before=180, seconds_after=60, max_lines=100000):
+        super().__init__(logging.DEBUG)
+        self.file_handler = file_handler
+        self.seconds_before = seconds_before
+        self.seconds_after = seconds_after
+        self.max_lines = max_lines          # a sensor that stays blocked (about 7 min): write what has been saved so far
+        self.lines = collections.deque()    # the buffer: (time in s, formatted line)
+        self.event_titles = []              # detected events that are not written yet
+        self.last_blocked = time.monotonic()    # when a sensor was last blocked
+
+    def emit(self, record):
+        self.lines.append((record.created, self.format(record)))
+        if not self.event_titles:
+            self._drop_old(record.created)
+
+    def _drop_old(self, now):
+        while self.lines and (self.lines[0][0] < now - self.seconds_before or len(self.lines) > self.max_lines):
+            self.lines.popleft()
+
+    def sensor_blocked(self):
+        """Called for every readout where a sensor is blocked."""
+        self.last_blocked = time.monotonic()
+
+    def start_event(self, title):
+        with self.lock:
+            if not self.event_titles:
+                self._drop_old(time.time())
+                # own thread, so that writing the file never delays the sensor readout
+                threading.Thread(target=self._finish_event, name="debug-buffer", daemon=True).start()
+            self.event_titles.append(title)     # an event during the wait is written together with the first one
+
+    def _finish_event(self):
+        while time.monotonic() - self.last_blocked < self.seconds_after and len(self.lines) < self.max_lines:
+            time.sleep(0.5)
+        with self.lock:     # the same lock as emit(): no lines are added meanwhile
+            titles, lines = self.event_titles, [line for _, line in self.lines]
+            self.event_titles = []
+            self.lines.clear()
+        text = "\n".join([f"===== {title} =====" for title in titles] + lines + ["===== end =====", ""])
+        # one single record, so that an event is never split between two files by the rotation
+        self.file_handler.handle(logging.LogRecord("debug", logging.DEBUG, "", 0, text, None, None))
+        logging.info("%d debug lines written to debug.log (%s)", len(lines), ", ".join(titles))
+
+debug_buffer = DebugBuffer(file_handler_debug)
+
+
 file_handler_info = RotatingFileHandler(
     filename_info,
     mode='w',                  # overwrite after rotation
@@ -65,7 +132,7 @@ file_handler_info = RotatingFileHandler(
 file_handler_info.setLevel(logging.INFO)
 # logging config
 logging.basicConfig(
-    level=logging.DEBUG, handlers=[console, file_handler_debug, file_handler_info],
+    level=logging.DEBUG, handlers=[console, debug_buffer, file_handler_info],
     style="{",
     format="{asctime} - {funcName} - {levelname}: {message}",
     )
@@ -328,6 +395,12 @@ class ObservationWriter(threading.Thread):
         "SELECT ?, ? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM observations WHERE timestamp = ?)"
     )
 
+    # the latest passage before an observation; INVALID is not a passage
+    PREVIOUS_SQL = (
+        "SELECT timestamp, moving_direction FROM observations "
+        "WHERE timestamp < ? AND moving_direction IN ('ENTRY', 'EXIT') ORDER BY timestamp DESC LIMIT 1"
+    )
+
     def __init__(self, pending_file, retry_delay=30.0):
         super().__init__(name="observation-writer", daemon=True)
         self.pending_file = pending_file
@@ -368,8 +441,14 @@ class ObservationWriter(threading.Thread):
         )
         try:
             cur = conn.cursor()
+            repeated = []       # (direction, time of the previous passage, time of this passage)
             for timestamp, direction in rows:
                 cur.execute(self.INSERT_SQL, (timestamp, direction, timestamp))
+                if direction in ("ENTRY", "EXIT"):
+                    cur.execute(self.PREVIOUS_SQL, (timestamp,))
+                    previous = cur.fetchone()
+                    if previous is not None and previous[1] == direction:
+                        repeated.append((direction, previous[0], timestamp))
             conn.commit()
         finally:
             conn.close()
@@ -377,6 +456,16 @@ class ObservationWriter(threading.Thread):
             del self.pending[:len(rows)]    # observations added during the write are kept
             self._save()
         logging.info("DB: saved %s", ", ".join(f"{direction} {timestamp}" for timestamp, direction in rows))
+        if repeated:
+            self._start_debug_event(repeated)
+
+    def _start_debug_event(self, repeated):
+        """Two ENTRY or two EXIT in a row: a passage was probably missed or misjudged, save the debug lines."""
+        def clock(ms):
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ms / 1000))
+        title = ", ".join(f"two {direction} in a row: {clock(first)} and {clock(second)}" for direction, first, second in repeated)
+        logging.info("%s, debug.log is written when the sensors have been free for %d s", title, debug_buffer.seconds_after)
+        debug_buffer.start_event(title)
 
     def _load(self):
         try:
@@ -461,9 +550,12 @@ class TrigEvaluationManager:
             
                 self.current_index_counter = self.next_index_counter - 1
 
-            # per-sample debug lines only when something happens, otherwise they would fill debug.log in about a minute
+            # per-sample debug lines only when something happens, otherwise they would fill the debug buffer in a few minutes
             samples = [self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter) for sensor_id in range(self.number_of_sensors)]
-            log_samples = self.current_state != AppLoggingState.IDLE or any(sample.trig_state == SensorTrigState.TRIG for sample in samples)
+            blocked = any(sample.trig_state == SensorTrigState.TRIG for sample in samples)
+            if blocked:
+                debug_buffer.sensor_blocked()
+            log_samples = self.current_state != AppLoggingState.IDLE or blocked
             if log_samples:
                 for sensor_id, sample in enumerate(samples):
                     logging.debug("sensor_id, list_index: (%d, %d)", sensor_id, self.current_index_counter)
