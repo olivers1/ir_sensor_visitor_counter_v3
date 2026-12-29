@@ -11,7 +11,7 @@ import numpy as np
 import logging
 from logging.handlers import RotatingFileHandler
 import mariadb
-import sys
+import json
 import threading
 from secrets import db_user, db_password, db_name
 
@@ -21,7 +21,11 @@ from secrets import db_user, db_password, db_name
 #                   (own thread, every change + every 5 s) so that the web page can show it live
 # v1.2  2026-12-21  "movement" renamed to "moving" (MovingDirection, identified_moving_direction,
 #                   _detect_moving_direction); the database column is now observations.moving_direction
-VERSION = "v1.2"
+# v1.2.1 2026-12-29 sampling raised from 12 to 50 Hz; the stable-state time is set in seconds (debounce_time) and the
+#                   per-sample debug lines are only written while a sensor is blocked or a passage is being logged
+# v1.2.2 2026-12-29 observations are not lost when the database is down: ObservationWriter saves them to PENDING_FILE and
+#                   retries until they are written, also after a restart. Errors in the evaluation are logged
+VERSION = "v1.2.2"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -36,6 +40,7 @@ mcp = MCP.MCP3008(spi, cs)  # create the mcp object
 # setup logging to files
 filename_debug = "/var/log/cat_observer_app/debug.log"  #"debug.log"
 filename_info = "/var/log/cat_observer_app/info.log"    #"info.log"
+PENDING_FILE = "/var/log/cat_observer_app/pending_observations.json"    # observations not yet written to the database
 # logging handlers
 console = logging.StreamHandler()
 console.setLevel(logging.INFO)     # set the log level which is printed to terminal output
@@ -311,17 +316,107 @@ class SensorStatusPublisher(threading.Thread):
         self.conn = None
 
 
+class ObservationWriter(threading.Thread):
+    """
+    Writes observations to the table observations in its own thread, so a slow or missing database never delays the
+    sensor readout. add() saves the observation to pending_file before it returns, and it is removed from there only
+    when the database has confirmed it. Failed writes are retried every retry_delay seconds and at the next start.
+    """
+    # a retry after a lost confirmation must not store the same observation twice
+    INSERT_SQL = (
+        "INSERT INTO observations (timestamp, moving_direction) "
+        "SELECT ?, ? FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM observations WHERE timestamp = ?)"
+    )
+
+    def __init__(self, pending_file, retry_delay=30.0):
+        super().__init__(name="observation-writer", daemon=True)
+        self.pending_file = pending_file
+        self.retry_delay = retry_delay    # wait this long (s) before the next try after a database error
+        self.lock = threading.Lock()      # protects pending and pending_file
+        self.new_observation = threading.Event()
+        self.pending = self._load()       # list of [timestamp, direction], oldest first
+
+    def add(self, timestamp, direction):
+        with self.lock:
+            self.pending.append([int(timestamp), direction])
+            self._save()
+        self.new_observation.set()
+
+    def run(self):
+        if self.pending:
+            logging.info("DB: %d unsaved observation(s) from the last run", len(self.pending))
+        while True:
+            self.new_observation.clear()
+            try:
+                self._flush()
+            except Exception as e:      # never let the thread die: the observations are still pending, retry later
+                logging.error("DB: %d observation(s) not written (%s), retrying in %d s", len(self.pending), e, self.retry_delay)
+            self.new_observation.wait(self.retry_delay if self.pending else None)
+
+    def _flush(self):
+        with self.lock:
+            rows = list(self.pending)
+        if not rows:
+            return
+        conn = mariadb.connect(
+            user=db_user,
+            password=db_password,
+            host="localhost",
+            port=3306,
+            database=db_name,
+            connect_timeout=2
+        )
+        try:
+            cur = conn.cursor()
+            for timestamp, direction in rows:
+                cur.execute(self.INSERT_SQL, (timestamp, direction, timestamp))
+            conn.commit()
+        finally:
+            conn.close()
+        with self.lock:
+            del self.pending[:len(rows)]    # observations added during the write are kept
+            self._save()
+        logging.info("DB: saved %s", ", ".join(f"{direction} {timestamp}" for timestamp, direction in rows))
+
+    def _load(self):
+        try:
+            with open(self.pending_file, encoding="utf-8") as f:
+                return [[int(timestamp), str(direction)] for timestamp, direction in json.load(f)]
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError, TypeError) as e:
+            logging.error("DB: could not read %s (%s), it is kept as .corrupt", self.pending_file, e)
+            try:
+                os.replace(self.pending_file, self.pending_file + ".corrupt")
+            except OSError:
+                pass
+            return []
+
+    def _save(self):
+        # written to a temporary file first, so a power failure cannot leave a half-written file
+        try:
+            tmp = self.pending_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.pending, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.pending_file)
+        except OSError as e:
+            logging.error("DB: could not write %s (%s), the observations are only kept in memory", self.pending_file, e)
+
+
 class TrigEvaluationManager:
     def __init__(self):
         self.sensor_trig_threshold = 1000   # sensor digital value (0 - 65535) to represent IR-sensor detection, a value below threshold means sensor is trigged/blocked
         self.number_of_sensors = 2
         self.sensors = []   # list containing all sensors
         self.initial_num_sample_columns = 1000  # specifies number of columns for the initial log array
-        self.readout_frequency = 12  # Hz (12 Hz in run mode) 
-        self.max_index_counter = 10000  # maximum number of colums (length) om sample array
+        self.readout_frequency = 50  # Hz
+        self.debounce_time = 0.08    # s: a sensor must keep the same state this long to be verified (stable)
+        self.max_index_counter = 15 * 60 * self.readout_frequency  # maximum number of colums (length) om sample array (15 min)
         self.current_index_counter = 0  # current index of sensor_log_sample_array
         self.next_index_counter = 0     # next index of sensor_log_sample_array 
-        self.num_consecutive_trigs = 4     # columns (5 columns in run mode) number of sensor trigs in a consecutive order to count it as a trig
+        self.num_consecutive_trigs = max(2, round(self.debounce_time * self.readout_frequency))     # columns, number of sensor trigs in a consecutive order to count it as a trig (4 at 50 Hz)
         self.sensor_handler = SensorHandler(self.number_of_sensors, self.initial_num_sample_columns, self.num_consecutive_trigs)
         self.verified_sensor_trig_state = [SensorTrigState.UNKNOWN, SensorTrigState.UNKNOWN]
         self.prev_verified_sensor_trig_state = [SensorTrigState.UNKNOWN, SensorTrigState.UNKNOWN]
@@ -347,13 +442,17 @@ class TrigEvaluationManager:
         self.all_sensors_trigged_simultaniously = False     # keeps track of if both sensors were trigged at the same any time during logging. Used for validating the _detect_moving_direction() 
         self.latest_sensor_values = [0] * self.number_of_sensors  # latest analog value per sensor (read by SensorStatusPublisher)
         self.status_publisher = SensorStatusPublisher(self)
+        self.observation_writer = ObservationWriter(PENDING_FILE)   # writes observations, keeps them if the database is down
 
     def run(self):
         logging.info("cat_observer main.py %s started", VERSION)
         for sensor_id in range(self.number_of_sensors):
             self.sensors.append(IrSensor(sensor_id, self.sensor_trig_threshold))
         self.status_publisher.start()   # publishes the sensors' free/blocked state to the database for the web page
+        self.observation_writer.start()
     
+        period = 1 / self.readout_frequency
+        next_readout = time.monotonic()
         while(True):    
             for sensor_id, sensor in enumerate(self.sensors):
                 sensor_data = sensor.get_sensor_data()
@@ -362,18 +461,29 @@ class TrigEvaluationManager:
             
                 self.current_index_counter = self.next_index_counter - 1
 
-            for sensor_id, sensor in enumerate(self.sensors):
-                logging.debug("sensor_id, list_index: (%d, %d)", sensor_id, self.current_index_counter)
-                logging.debug("%s | %d | %d", self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).trig_state.name, self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).timestamp, self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter).value)
-                    
-            time.sleep(1/self.readout_frequency) # setting periodic time for the sensor read
-            
+            # per-sample debug lines only when something happens, otherwise they would fill debug.log in about a minute
+            samples = [self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter) for sensor_id in range(self.number_of_sensors)]
+            log_samples = self.current_state != AppLoggingState.IDLE or any(sample.trig_state == SensorTrigState.TRIG for sample in samples)
+            if log_samples:
+                for sensor_id, sample in enumerate(samples):
+                    logging.debug("sensor_id, list_index: (%d, %d)", sensor_id, self.current_index_counter)
+                    logging.debug("%s | %d | %d", sample.trig_state.name, sample.timestamp, sample.value)
+
+            # wait for the next readout; the time spent on the work above and below is included in the period
+            next_readout += period
+            delay = next_readout - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            else:
+                next_readout = time.monotonic()     # running late: start over from now instead of catching up in a burst
+
             # start adding samples to the consecutive_trigs array and analyse it when number of samples exceeds size of the consecutive_trigs array
             if(self.current_index_counter >= self.num_consecutive_trigs - 1):
                 self.verify_sensor_trig_states()
             
             self.update_logging_state()
-            logging.debug("current_state: %s", self.current_state.name)
+            if log_samples:
+                logging.debug("verified_sensor_trig_state: %s, current_state: %s", [state.name for state in self.verified_sensor_trig_state], self.current_state.name)
 
     def verify_sensor_trig_states(self):
         # add samples to consecutive_trigs_array
@@ -381,11 +491,6 @@ class TrigEvaluationManager:
             for list_index in range(self.num_consecutive_trigs):
                 self.sensor_handler.consecutive_trigs_array[sensor_id][list_index] = self.sensor_handler.get_log_sample(sensor_id, self.current_index_counter - ((self.num_consecutive_trigs - 1) - list_index))
   
-        for list_index in range(self.num_consecutive_trigs):
-            for sensor_id in range(self.number_of_sensors):
-                logging.debug(f"sensor_id, list_index: ({sensor_id}, {list_index})")
-                logging.debug(f"{self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).trig_state.name} | {self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).timestamp} | {self.sensor_handler.get_element_consecutive_trigs_array(sensor_id, list_index).value}") 
-                
         # check if trig state is stable by verifying that all elements in a row only have the same trig state. Independtly of what trig state the other row have
         trig_states = np.array([[sample.trig_state.name for sample in row] for row in self.sensor_handler.consecutive_trigs_array])
         row_check = np.all(trig_states == trig_states[:, [0]], axis=1)
@@ -398,7 +503,6 @@ class TrigEvaluationManager:
                 self.verified_sensor_trig_state.append(self.sensor_handler.consecutive_trigs_array[sensor_id][0].trig_state)
             elif is_stable == False:
                 self.verified_sensor_trig_state.append(SensorTrigState.UNKNOWN) 
-        logging.debug("verified_sensor_trig_state: %s", [sensor_id.name for sensor_id in self.verified_sensor_trig_state])
         new_state = self.verified_sensor_trig_state
 
         if new_state != self.prev_verified_sensor_trig_state:
@@ -513,8 +617,8 @@ class TrigEvaluationManager:
         elif new_state == AppLoggingState.LOG_EVALUATION:
             try:
                 self.evaluate_logs()
-            finally:
-                return
+            except Exception:       # log the error and go on with the next passage
+                logging.exception("Evaluation of the logged passage failed")
             
     def capture_start_stop_index(self, action):
         # capture sample index when app logging is set to start and stop respectively
@@ -667,34 +771,8 @@ class TrigEvaluationManager:
         return self.identified_moving_direction
     
     def _write_to_database(self):
-        # Connect to MariaDB Platform
-        logging.info("DB: connecting…")
-        try:
-            conn = mariadb.connect(
-                user=db_user,
-                password=db_password,
-                host="localhost",
-                port=3306,
-                database=db_name,
-                connect_timeout=2
-            )
-        except mariadb.Error as e:
-            logging.error("DB: connection failed %s", e)
-            sys.exit(1)
-
-        # Get Cursor
-        cur = conn.cursor()
-
-        # write to database
-        cur.execute(
-            "INSERT INTO observations (timestamp, moving_direction) VALUES (?, ?)",
-            (self.identified_moving_direction[0], self.identified_moving_direction[1].name))
-        conn.commit()
-        logging.info("DB: connected, executing insert of identified moving direction")
-
-        # Close Connection
-        conn.close()
-        logging.info("DB: connection cloded")
+        timestamp, direction = self.identified_moving_direction
+        self.observation_writer.add(timestamp, direction.name)
 
     def clear_log_memory(self):
         # reset sensor handler buffers
