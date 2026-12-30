@@ -32,7 +32,9 @@ from secrets import db_user, db_password, db_name
 #                   detection until 1 min after the sensors became free are written to debug.log, then it is emptied
 # v1.2.6 2026-12-30 sample storage: a ring buffer with the latest second and a separate list for each passage replace the
 #                   growing array, so nothing has to be cleared every 15 min. The evaluation rules are unchanged
-VERSION = "v1.2.6"
+# v1.2.7 2026-12-30 the logging of a passage is stopped after max_logging_time if a sensor is still blocked: one INVALID is
+#                   stored, and the next passage can start when both sensors have become free
+VERSION = "v1.2.7"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -487,6 +489,8 @@ class TrigEvaluationManager:
         self.passage = []           # readouts of the passage to evaluate, from the first trig until the logging stopped
         self.log_started_timeout = 5    
         self.log_finished_timeout = 5   # timeout in seconds (before stopping logging and evaluate trig result) after logging has started and sensor state is NO_TRIG
+        self.max_logging_time = 150     # seconds (2.5 min), the logging of a passage is stopped after this time if a sensor is still blocked
+        self.logging_started = None     # time.monotonic() when the logging of the passage started
         self.countdown_timers = {
             SensorsState.EXACTLY_ONE_TRIG: CountdownTimer(self.log_started_timeout),  # timeout if only one sensor triggers
             SensorsState.NO_TRIG: CountdownTimer(self.log_finished_timeout), # timeout before evaluate logs after sensors all sensors are unblocked (NO_TRIG)
@@ -609,7 +613,11 @@ class TrigEvaluationManager:
         
         
         elif self.current_state == AppLoggingState.LOGGING:
-            if sensors_state == SensorsState.NO_TRIG:
+            # when both sensors are free the passage is about to be evaluated, so only stop if a sensor is blocked
+            if sensors_state != SensorsState.NO_TRIG and time.monotonic() - self.logging_started > self.max_logging_time:
+                self._abort_logging()
+
+            elif sensors_state == SensorsState.NO_TRIG:
                 if self.countdown_timers[SensorsState.NO_TRIG].is_started() == False:
                     self.countdown_timers[SensorsState.NO_TRIG].start()
 
@@ -646,6 +654,7 @@ class TrigEvaluationManager:
         elif new_state == AppLoggingState.IDLE:
             pass
         elif new_state == AppLoggingState.LOG_START:
+            self.logging_started = time.monotonic()
             self.sensor_handler.start_passage()
 
         elif new_state == AppLoggingState.LOGGING:
@@ -662,6 +671,13 @@ class TrigEvaluationManager:
             except Exception:       # log the error and go on with the next passage
                 logging.exception("Evaluation of the logged passage failed")
             
+    def _abort_logging(self):
+        """A sensor has been blocked for too long (something is stuck, or the cat stays in the flap): store INVALID and start over."""
+        logging.warning("Logging stopped after %d s: a sensor is still blocked, stored as INVALID", self.max_logging_time)
+        self.sensor_handler.end_passage()       # the samples are not evaluated: the direction is not known yet
+        self.observation_writer.add(round(time.time() * 1000), MovingDirection.INVALID.name)
+        self.enter_state(AppLoggingState.INIT)  # INIT waits until both sensors are free
+
     def _get_last_double_trig_index(self):
         # loop backwards through the passage to find the last index where both sensors were trigged at the same time
         for index in range(len(self.passage) - 1, 0, -1):
