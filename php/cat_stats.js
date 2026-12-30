@@ -38,6 +38,7 @@
       inside: '#D96B43',
       outside: '#3B82F6',
       noData: 'repeating-linear-gradient(135deg, rgba(128,128,128,0.35) 0 3px, rgba(128,128,128,0.12) 3px 6px)',  // tidslinjen: före första observationen
+      daylight: '#F2B100',                   // tidslinjen: streck från soluppgång till solnedgång
       future: 'rgba(128,128,128,0.10)',      // tidslinjen: resten av dagens dygn
       sensorFree: '#2f7d4f',                 // IR-sensor fri: grön etikett "FREE"
       sensorBlocked: '#b42318',              // IR-sensor blockerad: röd etikett "BLOCKED"
@@ -949,8 +950,10 @@
 
   // ---------- Väder (weather-widget.js) ----------
   // Vädret hämtas med WeatherWidget.load() och ritas så att varje dag får sin väderruta exakt i linje med dagens staplar:
-  // skrivbord = en rad direkt under stapeldiagrammet, mobil = en kolumn till höger om de liggande staplarna.
-  const WX_COL = 96;                                   // mobil: bredd (px) på väderkolumnen
+  // skrivbord = en rad per mätvärde direkt under stapeldiagrammet, mobil = en kolumn till höger om de liggande staplarna.
+  // Stilen följer diagrammet: samma typsnitt, gråtoner och vågräta linjer. Blått och orange används inte här, eftersom
+  // de betyder ute och inne i diagrammet.
+  const WX_COL = 104;                                  // mobil: bredd (px) på väderkolumnen
   let weatherDays = null, weatherLoading = false, weatherLast = 0, weatherVer = 0, wxKey = '', weekDates = [];
 
   function wxStyle() {
@@ -958,63 +961,49 @@
     const st = document.createElement('style');
     st.id = 'cat-wx-style';
     st.textContent =
-      '.cw-strip{display:flex;margin-top:2px}.cw-gut{flex:none;font-size:11px;color:var(--ww-muted);display:flex;align-items:center;justify-content:center}' +
-      '.cw-cells{display:flex;flex:none}' +
-      '.cw-cell{flex:1 1 0;min-width:0;display:flex;flex-direction:column;align-items:center;gap:3px;padding:4px 2px 2px;border-left:1px solid rgba(0,0,0,.08);text-align:center;box-sizing:border-box}' +
-      '.cw-cell:first-child{border-left:0}' +
-      '.cw .ww-ic,.cw-strip .ww-ic{font-size:26px;width:36px;height:30px}' +
-      '.cw-t{font-size:11px;color:var(--ww-muted)}.cw-tx{font-size:15px;font-weight:600}.cw-tn{font-size:12px;color:var(--ww-muted)}' +
-      '.cw-w{font-size:11px;color:var(--ww-muted);display:flex;align-items:center;gap:2px;white-space:nowrap}' +
-      '.cw-ar{font-size:14px;color:var(--ww-accent);display:inline-block}' +
-      '.cw-lb{font-size:11px;font-weight:400;color:var(--ww-muted);margin-right:5px}' +
-      '.cw-sun{font-size:11px;color:var(--ww-muted);display:flex;flex-direction:column;align-items:center;gap:1px;margin-top:3px;white-space:nowrap}.cw-sun i{font-size:13px;margin-right:3px;vertical-align:-2px}' +
-      '.cw-cap{font-size:11px;color:var(--ww-muted);margin-top:6px}' +
-      '.cw-mob{position:absolute;display:flex;align-items:center;gap:4px;box-sizing:border-box;padding:0 2px;border-top:1px solid rgba(0,0,0,.06)}' +
-      '.cw-mob .ww-ic{font-size:22px;width:26px;height:26px;flex:none}.cw-mob .cw-tx{font-size:12px}' +
-      '.cw-mob .ww-p{font-size:11px;padding:0 5px}';
+      // .ww.cw går före färgerna i weather-widget.js, även i mörkt läge (sidan är alltid ljus)
+      `.ww.cw{--ww-card:#f6f6f4;--ww-text:${CONFIG.inkPrimary};--ww-muted:${CONFIG.inkSecondary};--ww-accent:${CONFIG.inkSecondary};--ww-snow:${CONFIG.inkSecondary};--ww-sun:#BA7517;` +
+      `font-family:helvetica,arial,sans-serif;font-size:11px;line-height:1.3;color:${CONFIG.inkSecondary}}` +
+      '.cw b{font-weight:700;color:var(--ww-text)}.cw-nw{white-space:nowrap}' +
+      '.cw-strip{margin-top:6px}.cw-row{display:flex}' +
+      '.cw-gut{flex:none;display:flex;align-items:center;white-space:nowrap}' +
+      `.cw-cells{display:flex;flex:none;border-top:1px solid ${CONFIG.gridColor}}` +
+      '.cw-cell{flex:1 1 0;min-width:0;box-sizing:border-box;padding:6px 2px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}' +
+      '.cw .ww-ic{font-size:24px;width:34px;height:28px}' +
+      '.cw-temp b{font-size:13px}' +
+      `.cw-rain{justify-content:flex-end;height:44px;padding-bottom:0}.cw-dash{margin:auto 0}.cw-bar{background:${CONFIG.colors.excursionsStrong}}` +
+      '.cw-rain .cw-bar{width:22px;margin-top:2px;border-radius:4px 4px 0 0}' +
+      '.cw-ar{font-size:13px;line-height:1;display:inline-block;vertical-align:-2px;margin-right:2px}' +
+      '.cw-cap{margin-top:8px}' +
+      '.cw-head{position:absolute;text-align:center;font-size:11px;line-height:14px;font-weight:400}' +
+      `.cw-mob{position:absolute;display:flex;align-items:center;gap:4px;box-sizing:border-box;padding:0 2px;border-top:1px solid ${CONFIG.gridColor}}` +
+      '.cw-mob .ww-ic{font-size:22px;width:26px;height:26px;flex:none}.cw-mob b{font-size:12px}' +
+      '.cw-mob .cw-bar{display:inline-block;height:8px;margin-left:4px;border-radius:0 3px 3px 0}';
     document.head.appendChild(st);
   }
 
-  // Soluppgång/solnedgång (NOAA-förenklad algoritm) för Göteborg, visas i fast UTC+1 som resten av sidan.
-  const SUN = { lat: 57.7089, lon: 11.9746 };
-  function sunTimes(dateStr) {
-    const [Y, M, D] = dateStr.split('-').map(Number);
-    const rad = Math.PI / 180;
-    const n = Math.round((Date.UTC(Y, M - 1, D, 12) - Date.UTC(2000, 0, 1, 12)) / 864e5);
-    const Jstar = n - SUN.lon / 360;
-    const Mn = (357.5291 + 0.98560028 * Jstar) % 360;
-    const C = 1.9148 * Math.sin(Mn * rad) + 0.02 * Math.sin(2 * Mn * rad) + 0.0003 * Math.sin(3 * Mn * rad);
-    const lam = (Mn + C + 180 + 102.9372) % 360;
-    const Jt = Jstar + 0.0053 * Math.sin(Mn * rad) - 0.0069 * Math.sin(2 * lam * rad);
-    const dec = Math.asin(Math.sin(lam * rad) * Math.sin(23.4397 * rad));
-    const cosH = (Math.sin(-0.833 * rad) - Math.sin(SUN.lat * rad) * Math.sin(dec)) / (Math.cos(SUN.lat * rad) * Math.cos(dec));
-    if (cosH > 1 || cosH < -1) return null;
-    const H = Math.acos(cosH) / rad;
-    const hhmm = j => {
-      const m = ((Math.round((j - n) * 1440 + 720 + 60) % 1440) + 1440) % 1440;   // UTC+1
-      return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
-    };
-    return { rise: hhmm(Jt - H / 360), set: hhmm(Jt + H / 360) };
-  }
-  function sunHtml(d) {
-    const t = d && sunTimes(d);
-    if (!t) return '';
-    return `<div class="cw-sun"><span><i class="ti ti-sunrise" aria-hidden="true"></i>${t.rise}</span><span><i class="ti ti-sunset" aria-hidden="true"></i>${t.set}</span></div>`;
-  }
+  const wxNum = v => Number.isFinite(v) ? window.WeatherWidget.fmt(v) : '–';
+  const wxIcon = r => `<span class="ww-ic" title="${r.text}">${window.WeatherWidget.icons[r.icon]}</span>`;
+  const wxWind = r => `<span class="cw-nw" title="Wind from ${r.dirName}, gusts ${wxNum(r.gust)} m/s">` +
+    `<span class="cw-ar" style="transform:rotate(${Math.round((r.dir + 180) % 360)}deg)"><i class="ti ti-arrow-up" aria-hidden="true"></i></span>${wxNum(r.wind)}`;
+  // Regnstaplarnas längd (px): gemensam skala för veckan, minst 5 mm så att små mängder inte ser stora ut
+  const rainPx = (mm, days, full) => Math.max(2, Math.round(mm / Math.max(5, ...days.map(d => d.prec || 0)) * full));
 
-  function wxCell(r, mob, d) {
-    const WW = window.WeatherWidget, f = WW.fmt;
-    if (!r) return mob ? '' : '<div class="cw-t">–</div>' + sunHtml(d);
-    const wet = r.prec > 0 ? ' wet' : '';
-    const arrow = `<span class="cw-ar" style="transform:rotate(${Math.round((r.dir + 180) % 360)}deg)"><i class="ti ti-arrow-up" aria-hidden="true"></i></span>`;
-    if (mob) {
-      return `<span class="ww-ic" title="${r.text}">${WW.icons[r.icon]}</span><div>` +
-        `<div class="cw-tx">${f(r.tmax)}° <span class="cw-tn">${f(r.tmin)}°</span></div>` +
-        `<div class="cw-w">${arrow}${f(r.wind)} m/s</div><span class="ww-p${wet}">${f(r.prec)} mm</span></div>`;
-    }
-    return `<div class="ww-ic" title="${r.text}">${WW.icons[r.icon]}</div><div class="cw-t">${r.text}</div>` +
-      `<div class="cw-tx"><span class="cw-lb">max</span>${f(r.tmax)}°</div><div class="cw-tn"><span class="cw-lb">min</span>${f(r.tmin)}°</div>` +
-      `<div class="cw-w">${arrow}${f(r.wind)} m/s</div><span class="ww-p${wet}">${f(r.prec)} mm</span>${sunHtml(d)}`;
+  // Skrivbord: en rad per mätvärde. html(r): r = dagens väder (saknas om SMHI inte har data)
+  const wxRows = days => [
+    { name: 'Weather', html: r => r ? wxIcon(r) + `<span>${r.text}</span>` : '–' },
+    { name: 'Temp °C', cls: 'cw-temp', html: r => r
+      ? `<span title="Highest / lowest"><b class="cw-nw">${wxNum(r.tmax)}</b> / <span class="cw-nw">${wxNum(r.tmin)}</span></span>` : '–' },
+    { name: 'Rain mm', cls: 'cw-rain', html: r => r && r.prec > 0
+      ? `<b>${wxNum(r.prec)}</b><span class="cw-bar" style="height:${rainPx(r.prec, days, 22)}px"></span>` : '<span class="cw-dash">–</span>' },
+    { name: 'Wind m/s', html: r => r ? wxWind(r) + '</span>' : '–' },
+  ];
+
+  // Mobil: en kompakt ruta per dag
+  function wxCellMobile(r, days) {
+    if (!r) return '';
+    return wxIcon(r) + `<div><div class="cw-nw"><b>${wxNum(r.tmax)}°</b> ${wxNum(r.tmin)}°</div><div>${wxWind(r)} m/s</span></div>` +
+      `<div class="cw-nw">${r.prec > 0 ? `${wxNum(r.prec)} mm<span class="cw-bar" style="width:${rainPx(r.prec, days, 14)}px"></span>` : '0 mm'}</div></div>`;
   }
 
   // Placerar vädret under/bredvid stapeldiagrammet utifrån diagrammets egen rityta (chartArea). Körs efter varje layout.
@@ -1032,48 +1021,35 @@
     const mk = (tag, cls) => { const e = document.createElement(tag); e.className = cls; e.dataset.catWx = '1'; return e; };
     let last = wrap;
     if (!mob) {
-      const strip = mk('div', 'ww cw-strip');
-      const gut = mk('div', 'cw-gut');
-      gut.removeAttribute('data-cat-wx');
-      gut.style.width = (canvas.offsetLeft + ca.left) + 'px';
-      gut.textContent = 'Weather';
-      const cells = document.createElement('div');
-      cells.className = 'cw-cells';
-      cells.style.width = (ca.right - ca.left) + 'px';
-      weekDates.forEach(d => {
-        const cell = document.createElement('div');
-        cell.className = 'cw-cell';
-        cell.innerHTML = wxCell(byDate[d], false, d);
-        cells.appendChild(cell);
-      });
-      strip.append(gut, cells);
+      const strip = mk('div', 'ww cw cw-strip');
+      const gutW = canvas.offsetLeft + ca.left, cellsW = ca.right - ca.left;
+      strip.innerHTML = wxRows(weatherDays).map(row =>
+        `<div class="cw-row"><div class="cw-gut" style="width:${gutW}px">${row.name}</div>` +
+        `<div class="cw-cells" style="width:${cellsW}px">` +
+        weekDates.map(d => `<div class="cw-cell ${row.cls || ''}">${row.html(byDate[d])}</div>`).join('') + '</div></div>').join('');
       wrap.parentElement.insertBefore(strip, wrap.nextSibling);
       last = strip;
     } else {
       const rowH = (ca.bottom - ca.top) / weekDates.length;
-      const ov = mk('div', 'ww');
+      const ov = mk('div', 'ww cw');
       ov.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:0;';
+      const head = document.createElement('div');                    // rubrik centrerad ovanför kolumnen, i höjd med axelrubriken "excursions"
+      head.className = 'cw-head';
+      head.style.cssText = `left:${c.width - WX_COL}px;top:${c.scales.x1.top + 2}px;width:${WX_COL}px;`;   // + 2 px: samma baslinje som axelrubriken
+      head.style.fontFamily = Chart.defaults.font.family;           // samma typsnitt som axelrubriken "excursions"
+      head.textContent = 'Weather';
+      ov.appendChild(head);
       weekDates.forEach((d, i) => {
         const cell = document.createElement('div');
         cell.className = 'cw-mob';
         cell.style.cssText = `left:${c.width - WX_COL}px;top:${ca.top + i * rowH}px;width:${WX_COL}px;height:${rowH}px;`;
-        cell.innerHTML = wxCell(byDate[d], true, d);
+        cell.innerHTML = wxCellMobile(byDate[d], weatherDays);
         ov.appendChild(cell);
       });
       wrap.appendChild(ov);
     }
-    const cap = mk('div', 'ww cw-cap');
-    cap.textContent = 'Weather: SMHI observations, station Gothenburg (today so far). Sunrise/sunset calculated for Gothenburg.';
-    if (mob) {   // mobil: för trångt i cellerna, så dagens sol visas som en rad under diagrammet
-      const t = sunTimes(new Date(Date.now() + 3600000).toISOString().slice(0, 10));
-      if (t) {
-        const sun = mk('div', 'ww cw-sun');
-        sun.style.cssText = 'flex-direction:row;justify-content:center;gap:14px;margin-top:6px';
-        sun.innerHTML = `<span><i class="ti ti-sunrise" aria-hidden="true"></i>Sunrise ${t.rise}</span><span><i class="ti ti-sunset" aria-hidden="true"></i>Sunset ${t.set}</span>`;
-        last.parentElement.insertBefore(sun, last.nextSibling);
-        last = sun;
-      }
-    }
+    const cap = mk('div', 'ww cw cw-cap');
+    cap.textContent = 'Weather: SMHI observations, station Gothenburg (today so far).';
     last.parentElement.insertBefore(cap, last.nextSibling);
   }
   const wxPlugin = { id: 'wxLayout', afterLayout: c => layoutWeather(c) };
@@ -1110,7 +1086,30 @@
   // ---------- Tidslinje: senaste 7 dygnen (före veckodiagrammet) ----------
   // En rad per dygn (idag överst), 00–24. Färgerna är desamma som i resten av sidan: inne = CONFIG.colors.inside,
   // ute = CONFIG.colors.outside. Randigt = ingen data (före första observationen). Håll muspekaren över en del för tider.
+  // Strecket under varje rad visar dagsljuset: från soluppgång till solnedgång, på samma klockslagsaxel.
   let timelineHtml = '';
+
+  // Soluppgång/solnedgång (NOAA-förenklad algoritm) för Göteborg, visas i fast UTC+1 som resten av sidan.
+  const SUN = { lat: 57.7089, lon: 11.9746 };
+  function sunTimes(dateStr) {
+    const [Y, M, D] = dateStr.split('-').map(Number);
+    const rad = Math.PI / 180;
+    const n = Math.round((Date.UTC(Y, M - 1, D, 12) - Date.UTC(2000, 0, 1, 12)) / 864e5);
+    const Jstar = n - SUN.lon / 360;
+    const Mn = (357.5291 + 0.98560028 * Jstar) % 360;
+    const C = 1.9148 * Math.sin(Mn * rad) + 0.02 * Math.sin(2 * Mn * rad) + 0.0003 * Math.sin(3 * Mn * rad);
+    const lam = (Mn + C + 180 + 102.9372) % 360;
+    const Jt = Jstar + 0.0053 * Math.sin(Mn * rad) - 0.0069 * Math.sin(2 * lam * rad);
+    const dec = Math.asin(Math.sin(lam * rad) * Math.sin(23.4397 * rad));
+    const cosH = (Math.sin(-0.833 * rad) - Math.sin(SUN.lat * rad) * Math.sin(dec)) / (Math.cos(SUN.lat * rad) * Math.cos(dec));
+    if (cosH > 1 || cosH < -1) return null;
+    const H = Math.acos(cosH) / rad;
+    const hhmm = j => {
+      const m = ((Math.round((j - n) * 1440 + 720 + 60) % 1440) + 1440) % 1440;   // UTC+1
+      return String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+    };
+    return { rise: hhmm(Jt - H / 360), set: hhmm(Jt + H / 360) };
+  }
 
   // Delar upp [from, to) i perioder med samma läge. Läget bärs över från senaste händelsen före from.
   function daySegments(valid, from, to) {
@@ -1164,6 +1163,14 @@
     const grid = [6, 12, 18].map(h =>
       `<div style="position:absolute;top:0;bottom:0;left:${h / 24 * 100}%;width:1px;background:rgba(255,255,255,0.6);"></div>`).join('');
 
+    const dayPct = hhmm => { const [h, m] = hhmm.split(':').map(Number); return (h * 60 + m) / 1440 * 100; };
+    const sunOf = from => sunTimes(shifted(from).toISOString().slice(0, 10));
+    const sunBar = from => {
+      const t = sunOf(from);
+      return t ? `<div title="Daylight ${t.rise}–${t.set}" style="position:absolute;top:calc(100% + 3px);height:4px;border-radius:2px;` +
+        `left:${dayPct(t.rise).toFixed(2)}%;width:${(dayPct(t.set) - dayPct(t.rise)).toFixed(2)}%;background:${CONFIG.colors.daylight};"></div>` : '';
+    };
+
     let rows = '';
     for (let d = 0; d < 7; d++) {
       const from = todayStart - d * DAY;
@@ -1177,21 +1184,28 @@
       }).join('');
       rows += `<div style="display:flex;align-items:center;gap:${gap}px;">` +
         `<div style="width:${labelW}px;flex:none;font-size:${fs}px;white-space:nowrap;${d === 0 ? 'font-weight:700;' : ''}">${WEEKDAYS[shifted(from).getUTCDay()]} ${fmtDM(from)}</div>` +
-        `<div style="position:relative;flex:1;min-width:0;height:${mob ? 20 : 24}px;border-radius:5px;overflow:hidden;background:${CONFIG.colors.future};">${bars}${grid}</div>` +
+        `<div style="position:relative;flex:1;min-width:0;"><div style="position:relative;height:${mob ? 20 : 24}px;border-radius:5px;overflow:hidden;background:${CONFIG.colors.future};">${bars}${grid}</div>${sunBar(from)}</div>` +
         `<div style="width:${totW}px;flex:none;text-align:right;font-size:${fs}px;white-space:nowrap;">${fmtHM(out)}</div></div>`;
     }
 
+    // Ett streck per timme (längre vid siffrorna). Siffror var tredje timme.
+    const labelStep = 3;
+    const hourMarks = Array.from({ length: 25 }, (_, h) =>
+      `<span style="position:absolute;top:0;left:${(h / 24 * 100).toFixed(3)}%;width:1px;height:${h % labelStep ? 5 : 8}px;` +
+      `transform:translateX(${h === 0 ? '0' : h === 24 ? '-100%' : '-50%'});background:#a0a0a0;"></span>`).join('');
+    const hourLabels = Array.from({ length: 24 / labelStep + 1 }, (_, i) => i * labelStep).map(h =>
+      `<span style="position:absolute;top:10px;left:${h / 24 * 100}%;transform:translateX(${h === 0 ? '0' : h === 24 ? '-100%' : '-50%'});">${pad(h)}</span>`).join('');
     const ticks = `<div style="display:flex;gap:${gap}px;font-size:11px;color:${CONFIG.inkSecondary};">` +
-      `<div style="width:${labelW}px;flex:none;"></div><div style="position:relative;flex:1;height:14px;">` +
-      [0, 6, 12, 18, 24].map(h =>
-        `<span style="position:absolute;left:${h / 24 * 100}%;transform:translateX(${h === 0 ? '0' : h === 24 ? '-100%' : '-50%'});">${pad(h)}</span>`).join('') +
-      `</div><div style="width:${totW}px;flex:none;text-align:right;">time outside</div></div>`;
+      `<div style="width:${labelW}px;flex:none;"></div><div style="position:relative;flex:1;height:24px;">${hourMarks}${hourLabels}</div>` +
+      `<div style="width:${totW}px;flex:none;text-align:right;padding-top:10px;box-sizing:border-box;">time outside</div></div>`;
 
+    const today = sunOf(todayStart);
+    const sunLegend = today ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:14px;height:4px;border-radius:2px;background:${CONFIG.colors.daylight};"></span>Daylight, today ${today.rise}–${today.set}</span>` : '';
     const sw = (bg, label) => `<span style="display:inline-flex;align-items:center;gap:6px;"><span style="width:14px;height:10px;border-radius:2px;background:${bg};"></span>${label}</span>`;
     const legend = `<div style="display:flex;flex-wrap:wrap;gap:${mob ? '6px 14px' : '16px'};margin-bottom:${CONFIG.legendGap}px;font-size:12px;color:${CONFIG.inkSecondary};">` +
-      sw(CONFIG.colors.outside, 'Outside') + sw(CONFIG.colors.inside, 'Inside') + sw(CONFIG.colors.noData, 'No data') + `</div>`;
+      sw(CONFIG.colors.outside, 'Outside') + sw(CONFIG.colors.inside, 'Inside') + sw(CONFIG.colors.noData, 'No data') + sunLegend + `</div>`;
 
-    const html = legend + `<div style="display:flex;flex-direction:column;gap:${mob ? 6 : 8}px;">${rows}${ticks}</div>`;
+    const html = legend + `<div style="display:flex;flex-direction:column;gap:${mob ? 12 : 14}px;">${rows}${ticks}</div>`;
     if (html !== timelineHtml) { box.innerHTML = html; timelineHtml = html; }   // ritas bara om när något ändrats
   }
 
@@ -1267,12 +1281,12 @@
     renderWeather();
   }
 
-  const VERSION = 'v6.0';
+  const VERSION = 'v6.11';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
   window.CatStats = {
     refresh, dataChanged, schedule,
-    version: `${VERSION} · 2026-12-21 egen takt per del av sidan, pausar när fliken är dold`,
+    version: `${VERSION} · 2026-12-30 vädret under veckodiagrammet i samma stil som diagrammet; dagsljuset som streck i tidslinjen`,
   };
 
   document.addEventListener('DOMContentLoaded', () => {
