@@ -40,6 +40,7 @@
       noData: 'repeating-linear-gradient(135deg, rgba(128,128,128,0.35) 0 3px, rgba(128,128,128,0.12) 3px 6px)',  // tidslinjen: före första observationen
       daylight: '#F2B100',                   // tidslinjen: streck från soluppgång till solnedgång
       future: 'rgba(128,128,128,0.10)',      // tidslinjen: resten av dagens dygn
+      sensors: '#7C5CD6',                    // violett: vänsterkanten på rutan "IR sensors" (används inte till något annat)
       sensorFree: '#2f7d4f',                 // IR-sensor fri: grön etikett "FREE"
       sensorBlocked: '#b42318',              // IR-sensor blockerad: röd etikett "BLOCKED"
       sensorOffline: '#6B6B6B',              // ingen aktuell data: grå etikett "NO SIGNAL" / "NO DATA"
@@ -204,7 +205,7 @@
     const why = !s ? '' : s.error ? s.error
       : !rows.length ? 'the table sensor_status is empty – is main.py v1.1 running?' : '';
     const whyHtml = why ? `<div style="font-size:${mob ? 10.5 : 11}px;opacity:.7;margin-top:6px;line-height:1.35;overflow-wrap:anywhere;">${why.replace(/</g, '&lt;')}</div>` : '';
-    return `<div id="cat-sensors" style="flex:1 1 ${mob ? '100%' : '140px'};min-width:0;border-left:4px solid ${CONFIG.colors.excursionsSolid};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
+    return `<div id="cat-sensors" style="flex:1 1 ${mob ? '100%' : '140px'};min-width:0;border-left:4px solid ${CONFIG.colors.sensors};background:rgba(128,128,128,0.1);border-radius:8px;padding:${mob ? '8px 8px' : '10px 12px'};">` +
       `<div style="font-size:${mob ? 11 : 12}px;opacity:.7;">IR sensors</div>` +
       `<div style="display:grid;grid-template-columns:${cols};justify-content:start;align-items:center;gap:${mob ? '4px 10px' : '6px 12px'};margin-top:${mob ? 5 : 6}px;">` +
       cells + `</div>` + whyHtml + `</div>`;
@@ -965,7 +966,8 @@
       `.ww.cw{--ww-card:#f6f6f4;--ww-text:${CONFIG.inkPrimary};--ww-muted:${CONFIG.inkSecondary};--ww-accent:${CONFIG.inkSecondary};--ww-snow:${CONFIG.inkSecondary};--ww-sun:#BA7517;` +
       `font-family:helvetica,arial,sans-serif;font-size:11px;line-height:1.3;color:${CONFIG.inkSecondary}}` +
       '.cw b{font-weight:700;color:var(--ww-text)}.cw-nw{white-space:nowrap}' +
-      '.cw-strip{margin-top:6px}.cw-row{display:flex}' +
+      '.cw-strip{position:relative;margin-top:6px}.cw-row{display:flex}' +
+      `.cw-day{position:absolute;bottom:0;width:1px;background:${CONFIG.gridColor};pointer-events:none}` +
       '.cw-gut{flex:none;display:flex;align-items:center;white-space:nowrap}' +
       `.cw-cells{display:flex;flex:none;border-top:1px solid ${CONFIG.gridColor}}` +
       '.cw-cell{flex:1 1 0;min-width:0;box-sizing:border-box;padding:6px 2px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}' +
@@ -1026,7 +1028,10 @@
       strip.innerHTML = wxRows(weatherDays).map(row =>
         `<div class="cw-row"><div class="cw-gut" style="width:${gutW}px">${row.name}</div>` +
         `<div class="cw-cells" style="width:${cellsW}px">` +
-        weekDates.map(d => `<div class="cw-cell ${row.cls || ''}">${row.html(byDate[d])}</div>`).join('') + '</div></div>').join('');
+        weekDates.map(d => `<div class="cw-cell ${row.cls || ''}">${row.html(byDate[d])}</div>`).join('') + '</div></div>').join('') +
+        // lodräta linjer mellan dagarna, från diagrammets nederkant och förbi datumen: visar vilka staplar vädret hör till (6 = .cw-strip margin-top)
+        Array.from({ length: weekDates.length + 1 }, (_, i) =>
+          `<span class="cw-day" style="left:${(gutW + cellsW * i / weekDates.length - 0.5).toFixed(1)}px;top:${-(c.height - ca.bottom + 6).toFixed(1)}px"></span>`).join('');
       wrap.parentElement.insertBefore(strip, wrap.nextSibling);
       last = strip;
     } else {
@@ -1281,7 +1286,7 @@
     renderWeather();
   }
 
-  const VERSION = 'v6.11';
+  const VERSION = 'v6.13';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
   window.CatStats = {
