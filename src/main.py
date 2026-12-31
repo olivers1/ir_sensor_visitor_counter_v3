@@ -40,7 +40,9 @@ from secrets import db_user, db_password, db_name
 # v1.2.9 2026-12-31 protection against a wrong clock (the Pi has no battery-backed clock, so the time is wrong after a power
 #                   failure until it has been synchronized): the samples use a clock that never jumps (app_time_ms), and
 #                   observations wait in PENDING_FILE until the clock is right, then they are stored with the corrected time
-VERSION = "v1.2.9"
+# v1.2.10 2026-12-31 hysteresis: a sensor becomes blocked below 1000 and free again first at 1500, in between it keeps its state
+# v1.2.11 2026-12-31 the table sensor_status is only created if it is missing, which removes a needless warning at every start
+VERSION = "v1.2.11"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -195,9 +197,11 @@ class SensorSample:
 
 
 class IrSensor:
-    def __init__(self, mcp_channel :int, sensor_trig_threshold: int):
+    def __init__(self, mcp_channel :int, sensor_trig_threshold: int, sensor_release_threshold: int):
         self.mcp_channel = mcp_channel
-        self.sensor_trig_threshold = sensor_trig_threshold
+        self.sensor_trig_threshold = sensor_trig_threshold          # below: the sensor becomes trigged (blocked)
+        self.sensor_release_threshold = sensor_release_threshold    # this value or above: the sensor becomes free again
+        self.trig_state = SensorTrigState.NO_TRIG
         
     def get_sensor_data(self):
         # read sensor value and timestamp
@@ -206,12 +210,12 @@ class IrSensor:
         timestamp = app_time_ms()
         
         # evaluate readout value to determine if sensor was trigged (blocked)
-        trig_state = SensorTrigState.NO_TRIG
-        if(value < self.sensor_trig_threshold):   # detect sensor trig. below threshold == trig, above threshold = no trig
-            trig_state = SensorTrigState.TRIG    # trig detected
-        else:
-            trig_state = SensorTrigState.NO_TRIG  # no trig detected
-        return value, timestamp, trig_state
+        # hysteresis: between the two thresholds the sensor keeps its state, so a value close to a threshold does not make it flicker
+        if value < self.sensor_trig_threshold:
+            self.trig_state = SensorTrigState.TRIG       # trig detected
+        elif value >= self.sensor_release_threshold:
+            self.trig_state = SensorTrigState.NO_TRIG    # no trig detected
+        return value, timestamp, self.trig_state
     
 
 class SensorHandler:
@@ -377,14 +381,25 @@ class SensorStatusPublisher(threading.Thread):
             database=db_name,
             connect_timeout=2
         )
+        if not self._table_exists():
+            try:
+                cur = self.conn.cursor()
+                cur.execute(self.CREATE_SQL)    # creates the table the first time (needs CREATE privilege; otherwise create it by hand)
+                self.conn.commit()
+                cur.close()
+            except mariadb.Error as e:
+                logging.warning("Sensor status: could not create table sensor_status (%s)", e)
+        logging.info("Sensor status: connected to database")
+
+    def _table_exists(self):
         try:
             cur = self.conn.cursor()
-            cur.execute(self.CREATE_SQL)    # creates the table the first time (needs CREATE privilege; otherwise create it by hand)
-            self.conn.commit()
+            cur.execute("SELECT sensor_id FROM sensor_status LIMIT 1")
+            cur.fetchall()
             cur.close()
-        except mariadb.Error as e:
-            logging.warning("Sensor status: could not create table sensor_status (%s)", e)
-        logging.info("Sensor status: connected to database")
+            return True
+        except mariadb.Error:       # the table is missing, or cannot be read
+            return False
 
     def _close(self):
         if self.conn is not None:
@@ -549,6 +564,7 @@ class ObservationWriter(threading.Thread):
 class TrigEvaluationManager:
     def __init__(self):
         self.sensor_trig_threshold = 1000   # sensor digital value (0 - 65535) to represent IR-sensor detection, a value below threshold means sensor is trigged/blocked
+        self.sensor_release_threshold = 1500    # a trigged sensor is free again first when the value has reached this threshold (hysteresis)
         self.number_of_sensors = 2
         self.sensors = []   # list containing all sensors
         self.readout_frequency = 50  # Hz
@@ -583,7 +599,7 @@ class TrigEvaluationManager:
     def run(self):
         logging.info("cat_observer main.py %s started", VERSION)
         for sensor_id in range(self.number_of_sensors):
-            self.sensors.append(IrSensor(sensor_id, self.sensor_trig_threshold))
+            self.sensors.append(IrSensor(sensor_id, self.sensor_trig_threshold, self.sensor_release_threshold))
         self.status_publisher.start()   # publishes the sensors' free/blocked state to the database for the web page
         self.observation_writer.start()
     
