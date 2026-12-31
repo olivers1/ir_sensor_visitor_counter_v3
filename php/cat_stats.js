@@ -30,11 +30,10 @@
     sensorStaleMs: 15000,               // äldre data än så här (main.py skriver minst var 5:e s) visas som "no signal"
     mobileMaxWidth: 640,                // fönsterbredd (px) som räknas som mobil: då används mobilanpassad layout
     colors: {
-      excursions: 'rgba(184,184,184,0.5)',
-      excursionsStrong: '#A0A0A0',
-      excursionsOver: '#6B6B6B',            // mörkare grått för den del av inre ringen som överstiger ett varv (3 utflykter)          // samma ljusgrå utan genomskinlighet (inre ringen)
+      excursions: '#BDBDBD',                 // utflykter: samma grå i cirkeldiagrammets inre ring och i staplarna i Daily Summary
+      excursionsOver: '#6B6B6B',             // mörkare grått för den del av inre ringen som överstiger ett varv (4 utflykter)
       warning: '#E8890C',                     // amber: katten har varit ute länge
-      excursionsSolid: '#D6D6D6',            // samma ljusgrå färg som ogenomskinlig skiva
+      excursionsSolid: '#D6D6D6',            // ljusgrå vänsterkant på rutorna om utflykter
       inside: '#D96B43',
       outside: '#3B82F6',
       noData: 'repeating-linear-gradient(135deg, rgba(128,128,128,0.35) 0 3px, rgba(128,128,128,0.12) 3px 6px)',  // tidslinjen: före första observationen
@@ -332,7 +331,7 @@
 
   // ---------- Cirkeldiagram (idag) ----------
   // Yttre ring: tid ute / tid inne (etiketter utanför med tid och procent).
-  // Inre ring: antal utflykter, där ett helt varv = 3 utflykter. Siffran i mitten visar antalet.
+  // Inre ring: antal utflykter, där ett helt varv = 4 utflykter. Siffran i mitten visar antalet.
   let pie = null;
   let pieExcursions = 0;
   let pieRaw = [0, 0];                                               // tid ute / inne idag (ms)
@@ -342,7 +341,7 @@
   const pieVis = [true, true];                                       // vilka tårtbitar som är synliga (förklaringens rutor)
   let pieRingVisible = true;
   let pieBg = '#ffffff';
-  const EXC_PER_LAP = 3;
+  const EXC_PER_LAP = 4;
 
   // Bakgrundsfärgen bakom diagrammet (används för de tunna mellanrummen mellan fälten)
   function cardBg(el) {
@@ -418,7 +417,7 @@
         c.fillText(`(${(data[l.i] / total * 100).toFixed(1)}%)`, tx, y2 + fs * 0.6);
       });
 
-      // Inre ring: utflykter. Ett varv = 3 utflykter (4 utflykter = 1 1/3 varv).
+      // Inre ring: utflykter. Ett varv = 4 utflykter (5 utflykter = 1 1/4 varv).
       if (pieRingVisible) {
         const r2 = R * 0.65, r1 = R * 0.49, rm = (r1 + r2) / 2;
         const n = pieExcursions;
@@ -429,10 +428,10 @@
         c.lineCap = 'butt';
         c.strokeStyle = 'rgba(128,128,128,0.15)';                                                // bana
         c.beginPath(); c.arc(cx, cy, rm, 0, Math.PI * 2); c.stroke();
-        // Första varvet (1-3 utflykter) i ljusgrått; den del som överstiger 3 utflykter ritas ovanpå i mörkare grått
+        // Första varvet (1-4 utflykter) i ljusgrått; den del som överstiger 4 utflykter ritas ovanpå i mörkare grått
         const f1 = Math.min(n, EXC_PER_LAP) / EXC_PER_LAP;
         if (f1 > 0) {
-          c.strokeStyle = CONFIG.colors.excursionsStrong;
+          c.strokeStyle = CONFIG.colors.excursions;
           c.beginPath(); c.arc(cx, cy, rm, a0, a0 + Math.PI * 2 * f1); c.stroke();
         }
         if (n > EXC_PER_LAP) {
@@ -448,7 +447,7 @@
           c.stroke();
         });
         // Etikett i mitten, samma stil som etiketterna runt yttre ringen: fet text i samma mörkgrå färg som delen
-        // av inre ringen som överstiger 3 utflykter, med en ledlinje till inre ringen ("2 excursions" / "1 excursion").
+        // av inre ringen som överstiger 4 utflykter, med en ledlinje till inre ringen ("2 excursions" / "1 excursion").
         const grey = CONFIG.colors.excursionsOver;
         const fsx = isMobile() ? 12 : 15;
         const txt = `${n} ${n === 1 ? 'excursion' : 'excursions'}`;
@@ -469,6 +468,7 @@
         // Ledlinjen pekar på mitten av den senast ritade delen av inre ringen (utan utflykter: snett nedåt höger)
         const lastFrac = n > EXC_PER_LAP ? frac : f1;
         let aL = n === 0 ? Math.PI / 4 : a0 + Math.PI * lastFrac;
+        if (lastFrac === 0.5) aL = Math.PI / 4;                                                  // halvt varv: snett nedåt, annars ser linjen ut som ett minustecken efter texten
         if (split && n > 0 && lastFrac * Math.PI * 2 > 0.4) {
           // Tvåradig etikett är hög och smal: peka mer lodrätt (inom den ritade delen av ringen) så att linjen får plats
           let bestS = -1;
@@ -558,7 +558,7 @@
     });
     updatePie();
     const items = PIE_LABELS.map((label, i) => ({ label, color: pieColors()[i] }));
-    items.push({ label: `Number of excursions today (1 circle = ${EXC_PER_LAP} excursions)`, color: CONFIG.colors.excursionsStrong });
+    items.push({ label: `Number of excursions today (1 circle = ${EXC_PER_LAP} excursions)`, color: CONFIG.colors.excursions });
     buildLegend(canvas, items, (i, on) => {
       if (i === items.length - 1) pieRingVisible = on;               // inre ringen och siffran i mitten
       else pieVis[i] = on;
@@ -970,17 +970,19 @@
       `.cw-day{position:absolute;bottom:0;width:1px;background:${CONFIG.gridColor};pointer-events:none}` +
       '.cw-gut{flex:none;display:flex;align-items:center;white-space:nowrap}' +
       `.cw-cells{display:flex;flex:none;border-top:1px solid ${CONFIG.gridColor}}` +
+      `.cw-row:last-of-type .cw-cells{border-bottom:1px solid ${CONFIG.gridColor}}` +
       '.cw-cell{flex:1 1 0;min-width:0;box-sizing:border-box;padding:6px 2px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center}' +
       '.cw .ww-ic{font-size:24px;width:34px;height:28px}' +
       '.cw-temp b{font-size:13px}' +
-      `.cw-rain{justify-content:flex-end;height:44px;padding-bottom:0}.cw-dash{margin:auto 0}.cw-bar{background:${CONFIG.colors.excursionsStrong}}` +
-      '.cw-rain .cw-bar{width:22px;margin-top:2px;border-radius:4px 4px 0 0}' +
+      `.cw-rain{justify-content:flex-end;height:44px;padding-bottom:0}.cw-dash{margin:auto 0}.cw-bar{box-sizing:border-box;border:1.5px solid ${CONFIG.inkSecondary}}` +
+      '.cw-rain .cw-bar{width:22px;margin-top:2px;border-bottom:0;border-radius:4px 4px 0 0}' +
       '.cw-ar{font-size:13px;line-height:1;display:inline-block;vertical-align:-2px;margin-right:2px}' +
       '.cw-cap{margin-top:8px}' +
       '.cw-head{position:absolute;text-align:center;font-size:11px;line-height:14px;font-weight:400}' +
       `.cw-mob{position:absolute;display:flex;align-items:center;gap:4px;box-sizing:border-box;padding:0 2px;border-top:1px solid ${CONFIG.gridColor}}` +
+      `.cw-mob:last-child{border-bottom:1px solid ${CONFIG.gridColor}}` +
       '.cw-mob .ww-ic{font-size:22px;width:26px;height:26px;flex:none}.cw-mob b{font-size:12px}' +
-      '.cw-mob .cw-bar{display:inline-block;height:8px;margin-left:4px;border-radius:0 3px 3px 0}';
+      '.cw-mob .cw-bar{display:inline-block;height:8px;margin-left:4px;border-radius:0 2px 2px 0}';
     document.head.appendChild(st);
   }
 
@@ -989,7 +991,8 @@
   const wxWind = r => `<span class="cw-nw" title="Wind from ${r.dirName}, gusts ${wxNum(r.gust)} m/s">` +
     `<span class="cw-ar" style="transform:rotate(${Math.round((r.dir + 180) % 360)}deg)"><i class="ti ti-arrow-up" aria-hidden="true"></i></span>${wxNum(r.wind)}`;
   // Regnstaplarnas längd (px): gemensam skala för veckan, minst 5 mm så att små mängder inte ser stora ut
-  const rainPx = (mm, days, full) => Math.max(2, Math.round(mm / Math.max(5, ...days.map(d => d.prec || 0)) * full));
+  // Regnstaplarna är tomma med grå kantlinje (så att de inte liknar excursions); minst min px så att tomrummet syns
+  const rainPx = (mm, days, full, min) => Math.max(min, Math.round(mm / Math.max(5, ...days.map(d => d.prec || 0)) * full));
 
   // Skrivbord: en rad per mätvärde. html(r): r = dagens väder (saknas om SMHI inte har data)
   const wxRows = days => [
@@ -997,7 +1000,7 @@
     { name: 'Temp °C', cls: 'cw-temp', html: r => r
       ? `<span title="Highest / lowest"><b class="cw-nw">${wxNum(r.tmax)}</b> / <span class="cw-nw">${wxNum(r.tmin)}</span></span>` : '–' },
     { name: 'Rain mm', cls: 'cw-rain', html: r => r && r.prec > 0
-      ? `<b>${wxNum(r.prec)}</b><span class="cw-bar" style="height:${rainPx(r.prec, days, 22)}px"></span>` : '<span class="cw-dash">–</span>' },
+      ? `<b>${wxNum(r.prec)}</b><span class="cw-bar" style="height:${rainPx(r.prec, days, 22, 4)}px"></span>` : '<span class="cw-dash">–</span>' },
     { name: 'Wind m/s', html: r => r ? wxWind(r) + '</span>' : '–' },
   ];
 
@@ -1005,7 +1008,7 @@
   function wxCellMobile(r, days) {
     if (!r) return '';
     return wxIcon(r) + `<div><div class="cw-nw"><b>${wxNum(r.tmax)}°</b> ${wxNum(r.tmin)}°</div><div>${wxWind(r)} m/s</span></div>` +
-      `<div class="cw-nw">${r.prec > 0 ? `${wxNum(r.prec)} mm<span class="cw-bar" style="width:${rainPx(r.prec, days, 14)}px"></span>` : '0 mm'}</div></div>`;
+      `<div class="cw-nw">${r.prec > 0 ? `${wxNum(r.prec)} mm<span class="cw-bar" style="width:${rainPx(r.prec, days, 14, 5)}px"></span>` : '0 mm'}</div></div>`;
   }
 
   // Placerar vädret under/bredvid stapeldiagrammet utifrån diagrammets egen rityta (chartArea). Körs efter varje layout.
@@ -1047,14 +1050,14 @@
       weekDates.forEach((d, i) => {
         const cell = document.createElement('div');
         cell.className = 'cw-mob';
-        cell.style.cssText = `left:${c.width - WX_COL}px;top:${ca.top + i * rowH}px;width:${WX_COL}px;height:${rowH}px;`;
+        cell.style.cssText = `left:${c.width - WX_COL}px;top:${ca.top + i * rowH}px;width:${WX_COL}px;height:${rowH + (i === weekDates.length - 1 ? 1 : 0)}px;`;   // + 1 px: plats för strecket under sista dagen
         cell.innerHTML = wxCellMobile(byDate[d], weatherDays);
         ov.appendChild(cell);
       });
       wrap.appendChild(ov);
     }
     const cap = mk('div', 'ww cw cw-cap');
-    cap.textContent = 'Weather: SMHI observations, station Gothenburg (today so far).';
+    cap.textContent = 'SMHI observations, station Gothenburg (today so far).';
     last.parentElement.insertBefore(cap, last.nextSibling);
   }
   const wxPlugin = { id: 'wxLayout', afterLayout: c => layoutWeather(c) };
@@ -1286,7 +1289,7 @@
     renderWeather();
   }
 
-  const VERSION = 'v6.13';
+  const VERSION = 'v6.20';
   // Versionsnummer (major.minor): major höjs vid större/ändrade funktioner, minor vid mindre justeringar. Start: v1.0 (2026-12-12).
   // version: används för att kontrollera att webbläsaren har laddat rätt fil (skriv CatStats.version i webbläsarens konsol)
   window.CatStats = {
