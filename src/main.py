@@ -13,6 +13,7 @@ import mariadb
 import json
 import threading
 import collections
+import subprocess
 from secrets import db_user, db_password, db_name
 
 # Version (vMAJOR.MINOR): MAJOR for new or changed functions, MINOR for small adjustments.
@@ -36,7 +37,10 @@ from secrets import db_user, db_password, db_name
 #                   stored, and the next passage can start when both sensors have become free
 # v1.2.8 2026-12-31 a passage is evaluated when both sensors have been free for 3 s (was 5 s), so that two passages close
 #                   together are not merged into one
-VERSION = "v1.2.8"
+# v1.2.9 2026-12-31 protection against a wrong clock (the Pi has no battery-backed clock, so the time is wrong after a power
+#                   failure until it has been synchronized): the samples use a clock that never jumps (app_time_ms), and
+#                   observations wait in PENDING_FILE until the clock is right, then they are stored with the corrected time
+VERSION = "v1.2.9"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -142,6 +146,33 @@ logging.basicConfig(
     format="{asctime} - {funcName} - {levelname}: {message}",
     )
 
+# The system clock can jump when it is synchronized, time.monotonic() never does. The samples therefore get their time from
+# app_time_ms(): the system time when the program started + the time that has passed since then.
+APP_CLOCK_OFFSET = time.time() - time.monotonic()
+
+def app_time_ms():
+    return round((time.monotonic() + APP_CLOCK_OFFSET) * 1000)
+
+def read_boot_id():
+    """Identifies this start of the Pi: time.monotonic() can only be compared within the same start."""
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+def system_clock_synchronized():
+    """True when the system clock has been synchronized with a time server since the Pi started."""
+    if os.path.exists("/run/systemd/timesync/synchronized"):    # created by systemd-timesyncd at the first synchronization
+        return True
+    try:    # works for other time services too
+        answer = subprocess.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                                capture_output=True, text=True, timeout=10)
+        return answer.stdout.strip() == "yes"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class SensorTrigState(Enum):
     NO_TRIG = 0
     TRIG = 1
@@ -172,7 +203,7 @@ class IrSensor:
         # read sensor value and timestamp
         sensor_read = AnalogIn(mcp, self.mcp_channel)
         value = sensor_read.value
-        timestamp = round(time.time()*1000)
+        timestamp = app_time_ms()
         
         # evaluate readout value to determine if sensor was trigged (blocked)
         trig_state = SensorTrigState.NO_TRIG
@@ -369,6 +400,7 @@ class ObservationWriter(threading.Thread):
     Writes observations to the table observations in its own thread, so a slow or missing database never delays the
     sensor readout. add() saves the observation to pending_file before it returns, and it is removed from there only
     when the database has confirmed it. Failed writes are retried every retry_delay seconds and at the next start.
+    Nothing is written to the database until the system clock is synchronized; the time is then corrected (_correct_times).
     """
     # a retry after a lost confirmation must not store the same observation twice
     INSERT_SQL = (
@@ -388,11 +420,17 @@ class ObservationWriter(threading.Thread):
         self.retry_delay = retry_delay    # wait this long (s) before the next try after a database error
         self.lock = threading.Lock()      # protects pending and pending_file
         self.new_observation = threading.Event()
-        self.pending = self._load()       # list of [timestamp, direction], oldest first
+        self.boot_id = read_boot_id()
+        self.clock_synchronized = False
+        # list of observations, oldest first: [timestamp, direction, monotonic_ms, boot_id] until the time has been
+        # corrected, then [timestamp, direction]
+        self.pending = self._load()
 
-    def add(self, timestamp, direction):
+    def add(self, app_timestamp, direction):
+        """app_timestamp: time of the observation according to app_time_ms()."""
+        monotonic_ms = round(app_timestamp - APP_CLOCK_OFFSET * 1000)
         with self.lock:
-            self.pending.append([int(timestamp), direction])
+            self.pending.append([self._system_time_ms(monotonic_ms), direction, monotonic_ms, self.boot_id])
             self._save()
         self.new_observation.set()
 
@@ -407,9 +445,42 @@ class ObservationWriter(threading.Thread):
                 logging.error("DB: %d observation(s) not written (%s), retrying in %d s", len(self.pending), e, self.retry_delay)
             self.new_observation.wait(self.retry_delay if self.pending else None)
 
+    @staticmethod
+    def _system_time_ms(monotonic_ms):
+        """What the system clock, as it is set now, says that the time was at monotonic_ms."""
+        return round((time.time() - time.monotonic()) * 1000) + monotonic_ms
+
+    def _correct_times(self):
+        """
+        Gives the observations their final time. It is saved before the database is used, so that a retry has the same time.
+        Observations from an earlier start of the Pi cannot be corrected: they keep the time the clock showed then.
+        """
+        corrected = []
+        for row in self.pending:
+            timestamp, direction = row[:2]
+            if len(row) == 4 and row[3] == self.boot_id:
+                timestamp = self._system_time_ms(row[2])
+                if abs(timestamp - row[0]) >= 1000:
+                    logging.info("Clock: time of %s corrected by %+.1f s", direction, (timestamp - row[0]) / 1000)
+            elif len(row) == 4:
+                logging.warning("Clock: the Pi was restarted before the time of %s %d was checked, it may be wrong", direction, timestamp)
+            corrected.append([timestamp, direction])
+        if corrected != self.pending:
+            self.pending = corrected
+            self._save()
+
     def _flush(self):
+        if not self.clock_synchronized:     # checked without the lock: it can take time, and add() must never wait for it
+            self.clock_synchronized = system_clock_synchronized()
         with self.lock:
-            rows = list(self.pending)
+            if not self.clock_synchronized and any(len(row) == 4 and row[3] == self.boot_id for row in self.pending):
+                rows = None     # wait with everything until the time can be corrected
+            else:
+                self._correct_times()
+                rows = list(self.pending)
+        if rows is None:
+            logging.info("Clock: not synchronized yet, %d observation(s) are kept until it is", len(self.pending))
+            return
         if not rows:
             return
         conn = mariadb.connect(
@@ -451,10 +522,10 @@ class ObservationWriter(threading.Thread):
     def _load(self):
         try:
             with open(self.pending_file, encoding="utf-8") as f:
-                return [[int(timestamp), str(direction)] for timestamp, direction in json.load(f)]
+                return [[int(row[0]), str(row[1])] + ([int(row[2]), str(row[3])] if len(row) == 4 else []) for row in json.load(f)]
         except FileNotFoundError:
             return []
-        except (OSError, ValueError, TypeError) as e:
+        except (OSError, ValueError, TypeError, LookupError) as e:
             logging.error("DB: could not read %s (%s), it is kept as .corrupt", self.pending_file, e)
             try:
                 os.replace(self.pending_file, self.pending_file + ".corrupt")
@@ -677,7 +748,7 @@ class TrigEvaluationManager:
         """A sensor has been blocked for too long (something is stuck, or the cat stays in the flap): store INVALID and start over."""
         logging.warning("Logging stopped after %d s: a sensor is still blocked, stored as INVALID", self.max_logging_time)
         self.sensor_handler.end_passage()       # the samples are not evaluated: the direction is not known yet
-        self.observation_writer.add(round(time.time() * 1000), MovingDirection.INVALID.name)
+        self.observation_writer.add(app_time_ms(), MovingDirection.INVALID.name)
         self.enter_state(AppLoggingState.INIT)  # INIT waits until both sensors are free
 
     def _get_last_double_trig_index(self):
