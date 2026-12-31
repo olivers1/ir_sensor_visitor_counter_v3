@@ -1,0 +1,26 @@
+# Starts src/main.py at boot and starts it again if it stops for any reason.
+# Replaces the @reboot line in root's crontab: never use both, two programs would then read the same sensors.
+#
+# Install:  sudo cp systemd/cat-observer.service /etc/systemd/system/
+#           sudo systemctl daemon-reload && sudo systemctl enable cat-observer
+# Status:   systemctl status cat-observer
+# Restart:  sudo systemctl restart cat-observer      (after a change in main.py)
+# Crashes:  journalctl -u cat-observer
+
+[Unit]
+Description=Cat ObServer: IR sensor visitor counter
+# start after the database, but run without it too: main.py keeps the observations until it is available
+After=mariadb.service
+# never give up, no matter how many times the program has been restarted
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/home/olivers/Documents/programming/venv/vistor_counter/bin/python3 /home/olivers/Documents/programming/ir_sensor_visitor_counter_v3/src/main.py
+# root, as with cron: the log files in /var/log/cat_observer_app are owned by root
+User=root
+WorkingDirectory=/root
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

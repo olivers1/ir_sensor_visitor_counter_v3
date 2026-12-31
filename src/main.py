@@ -34,7 +34,9 @@ from secrets import db_user, db_password, db_name
 #                   growing array, so nothing has to be cleared every 15 min. The evaluation rules are unchanged
 # v1.2.7 2026-12-30 the logging of a passage is stopped after max_logging_time if a sensor is still blocked: one INVALID is
 #                   stored, and the next passage can start when both sensors have become free
-VERSION = "v1.2.7"
+# v1.2.8 2026-12-31 a passage is evaluated when both sensors have been free for 3 s (was 5 s), so that two passages close
+#                   together are not merged into one
+VERSION = "v1.2.8"
 
 
 # IO-pin setup for IR-leds with pwm output signal
@@ -488,7 +490,7 @@ class TrigEvaluationManager:
         self.previous_state = AppLoggingState.INIT  # keeps track of the previous app logging state
         self.passage = []           # readouts of the passage to evaluate, from the first trig until the logging stopped
         self.log_started_timeout = 5    
-        self.log_finished_timeout = 5   # timeout in seconds (before stopping logging and evaluate trig result) after logging has started and sensor state is NO_TRIG
+        self.log_finished_timeout = 3   # timeout in seconds (before stopping logging and evaluate trig result) after logging has started and sensor state is NO_TRIG
         self.max_logging_time = 150     # seconds (2.5 min), the logging of a passage is stopped after this time if a sensor is still blocked
         self.logging_started = None     # time.monotonic() when the logging of the passage started
         self.countdown_timers = {
